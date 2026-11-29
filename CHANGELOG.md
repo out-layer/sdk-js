@@ -30,8 +30,20 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
   takes `network` (`mainnet` by default), which chooses the API when
   `baseUrl` is not given. `WalletContract.ask(id, …)` and `get(id)` throw
   a `CustodyError` for an answer that names another id, so `run` and `relay`
-  sign one request per id of the agent's own. Nothing of the binding methods
-  changes.
+  sign one request per id of the agent's own. A new id refused while another
+  operation of the wallet waits is a `CustodyError` with `code`
+  `'operation_waiting'` and `waitingOperationId`. Nothing of the binding
+  methods changes.
+- `verifyPolicyStatement` and `policyStatement` (types
+  `PolicyStatementAnswer`, `PolicyStatementExpectation`): hold a policy's
+  ciphertext to its plaintext by the keystore's signed
+  `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`,
+  `vote`), with the keystore approved by the DAO through the caller's RPC;
+  option `policyHash` holds the `vote` line to the hash an approver signs.
+  `client.policy.encrypt()` answers `policy_json`, `policy_hash`,
+  `keystore_public_key` and `policy_statement_signature`;
+  `client.policy.open(encryptedData)` answers the plaintext of a ciphertext
+  with the same statement.
 
 ### Changed
 

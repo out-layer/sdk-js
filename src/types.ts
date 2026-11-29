@@ -2076,7 +2076,7 @@ export interface paths {
          *     `encrypted_base64` is what gets stored in NEAR via
          *     `store_wallet_policy(...)` after the keystore signs it; `policy_hash`
          *     is the sha256 of the canonical plaintext that was encrypted — what a
-         *     locked policy's approvers vote on.
+         *     locked policy's approvers vote on, and the statement's `vote` line.
          *
          *     `approval.locked: true` is accepted only with a reachable quorum —
          *     `threshold` of at least 1 and at least that many approvers with an
@@ -2087,7 +2087,9 @@ export interface paths {
          *     owner cannot decrypt `encrypted_base64`, so the answer carries what
          *     holds it to a plaintext: `policy_json`, the exact text the keystore
          *     encrypted, and the keystore's statement over the two
-         *     (`keystore_public_key`, `policy_statement_signature`). The statement
+         *     (`keystore_public_key`, `policy_statement_signature`, `policy_hash`).
+         *     The keystore signs it with its registration key in the keystore DAO,
+         *     an ed25519 key; a keystore without one encrypts nothing. The statement
          *     is this text, one field per line, joined by `\n`, with no newline at
          *     the end:
          *
@@ -2097,6 +2099,7 @@ export interface paths {
          *     wallet:<the wallet's key as the contract stores it, ed25519:<hex>>
          *     blob:<sha256 of the decoded bytes of encrypted_base64, hex>
          *     policy:<sha256 of the bytes of policy_json, hex>
+         *     vote:<policy_hash: sha256 of the canonical JSON of policy_json, hex>
          *     ```
          *
          *     A client builds the text from its own values, verifies the Ed25519
@@ -2143,8 +2146,15 @@ export interface paths {
          *     `approval.locked`, the keystore signs only with that policy's
          *     approvers' quorum. This call then answers `status: pending_approval`
          *     with the `approval_id` the approvers vote on (`approve` /
-         *     `reject`, as for any pending operation; `request_data.policy` is the
-         *     new policy they are approving) and a `request_id`. Once the threshold
+         *     `reject`, as for any pending operation) and a `request_id`. The
+         *     approval's `request_data` carries the new policy as the keystore
+         *     opened it, `policy_json`, with the keystore's statement over it and
+         *     its ciphertext (`keystore_public_key`, `policy_statement_signature`);
+         *     an approver reads the text only once that statement verifies with the
+         *     `policy_hash` of the `policy_update` operation it signs
+         *     (`verifyPolicyStatement` with `policyHash`). The current policy's
+         *     `webhook_url` receives `approval_needed` with the same
+         *     `request_data`. Once the threshold
          *     is met the signature is on `GET /wallet/v1/requests/{request_id}`
          *     (`status: success`, `result.wallet_signature`, `version`,
          *     `locked`, `valid_until`, `encrypted_data`); the owner sends
@@ -2182,9 +2192,14 @@ export interface paths {
          *     `blob` against the bytes the chain holds, `policy` against the text
          *     you are about to show. The same check holds the ciphertext of a
          *     policy update its approvers released (`result.encrypted_data` of the
-         *     request) to its plaintext before it is signed into a transaction.
+         *     request) to its plaintext before it is signed into a transaction. The
+         *     statement's `vote` line, `policy_hash`, is the hash a locked policy's
+         *     approvers vote on for that plaintext.
          *
-         *     A ciphertext that is not this wallet's policy is `400`.
+         *     A ciphertext that is not this wallet's policy, or whose plaintext is
+         *     not JSON, is `400`. The keystore signs the statement with its ed25519
+         *     registration key in the keystore DAO; a keystore without one opens
+         *     nothing.
          */
         post: operations["openPolicy"];
         delete?: never;
@@ -3468,15 +3483,18 @@ export interface paths {
          *     row under `/wallet/v1/requests`: it is read at
          *     `GET /wallet/contract/v1/operations/{id}`.
          *
-         *     **A wallet has one prepared request at a time.** While an operation
-         *     is `awaiting_signature`, or `relayed` with no outcome yet, and the
-         *     wallet contract would still take its request, another operation is not
+         *     **A wallet has one prepared request at a time.** While another
+         *     operation of the wallet was handed `tee_half`, did not succeed (a
+         *     `failed` or `closed` one included), and is within the ten minutes the wallet contract takes its request for (and
+         *     30 seconds more for the chain's clock), a new operation is not
          *     prepared: it is refused with `409 operation_waiting`, whose
          *     `waiting_operation_id` is the waiting operation's `id`
-         *     (`OperationWaitingResponse`), and nothing exists under the new `id`.
-         *     Relay the waiting operation or read it by its `id`, or ask again once
-         *     its ten minutes have ended. Asking under the waiting operation's own
-         *     `id` answers where it stands.
+         *     (`OperationWaitingResponse`), and nothing is prepared under the new
+         *     `id`. Read the waiting operation by its `id`
+         *     (`GET /wallet/contract/v1/operations/{id}`), relay it if it waits for
+         *     the agent's half and is still wanted, or ask again once its time has
+         *     ended; an operation is not cancelled. Asking under the waiting
+         *     operation's own `id` continues it.
          *
          *     A live quote is counted against the wallet's quote budget before it
          *     is asked for. When the counter cannot be reached the operation is
@@ -4240,12 +4258,12 @@ export interface components {
             /** @description Seconds until the counter that refused this clears; null when unknown. */
             retry_after_seconds?: number | null;
         };
-        /** @description The `409` of `POST /wallet/contract/v1/operations` when another operation of the wallet is prepared and not over: it waits for the agent's half, or it was relayed and has no outcome yet, and the wallet contract would still take its request. Nothing exists under the `id` that was asked for. */
+        /** @description The `409` of `POST /wallet/contract/v1/operations` when another operation of the wallet was handed `tee_half`, did not succeed, and the wallet contract may still take its request: its ten minutes, and 30 seconds more for the chain's clock, have not ended. Nothing is prepared under the `id` that was asked for. */
         OperationWaitingResponse: {
             /** @enum {string} */
             error: "operation_waiting";
             message: string;
-            /** @description The `id` the agent asked for the waiting operation under. Relay it, or read it at `GET /wallet/contract/v1/operations/{id}`; once it is over, or its ten minutes have ended, the next operation is prepared. */
+            /** @description The `id` the agent asked for the waiting operation under. Read it at `GET /wallet/contract/v1/operations/{id}` and relay it if it waits for the agent's half and is still wanted; once it has succeeded, or its time has ended, the next operation is prepared. There is no cancel. */
             waiting_operation_id: string;
         };
         /**
@@ -5675,7 +5693,7 @@ export interface components {
         EncryptPolicyResponse: {
             encrypted_base64: string;
             wallet_pubkey: string;
-            /** @description sha256 (hex) of the canonical plaintext that was encrypted — every object's keys sorted, compact — which a locked policy's approvers vote on inside the `policy_update` operation. */
+            /** @description The statement's `vote` line: sha256 (hex) of the canonical plaintext that was encrypted — every object's keys sorted, compact — which a locked policy's approvers vote on inside the `policy_update` operation. */
             policy_hash: string;
             /** @description The plaintext the keystore encrypted, byte for byte: the policy as it will be read from the chain. The statement's `policy` line is the sha256 of these bytes. */
             policy_json: string;
@@ -5691,6 +5709,8 @@ export interface components {
         OpenPolicyResponse: {
             /** @description The plaintext of `encrypted_data`, byte for byte. The statement's `policy` line is the sha256 of these bytes. */
             policy_json: string;
+            /** @description The statement's `vote` line: the canonical hash of `policy_json` that a locked policy's approvers vote on, hex. */
+            policy_hash: string;
             /** @description The keystore's registration key, `ed25519:<base58>`: the key the keystore DAO's `is_keystore_approved` takes. */
             keystore_public_key: string;
             /** @description That key's Ed25519 signature over the `OUTLAYER_WALLET_POLICY/V1` statement, 64 bytes in hex. */
@@ -5739,7 +5759,7 @@ export interface components {
             /** @description The `policy_update` operation hash the approvers sign (see `Nep413Auth`): `{wallet_pubkey, policy_hash, version, locked, caller}`, canonical. */
             request_hash: string;
             required_approvals: number;
-            /** @description What the approvers are approving: `policy` (the new policy's plaintext, as it will be stored), `policy_hash`, `version`, `locked`, `caller`, `wallet_pubkey`, `encrypted_data`. */
+            /** @description What the approvers are approving: `policy_hash`, `version`, `locked`, `caller`, `wallet_pubkey`, `encrypted_data`, and `policy_json` (the new policy's plaintext, byte for byte) with `keystore_public_key` and `policy_statement_signature`, the keystore's statement over it. An approver shows `policy_json` only when that statement verifies with the `policy_hash` of the operation it signs. */
             request_data: {
                 [key: string]: unknown;
             };
@@ -12291,7 +12311,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description `conflict`: the request's nonce was already taken (sign the request again with another nonce), or the `id` was used for another content, or 20 operations of this wallet already wait for the approvers. `operation_waiting`: another operation of this wallet is prepared and not over; `waiting_operation_id` names it (`OperationWaitingResponse`). `wallet_busy`: another operation is using this wallet (`WalletBusyResponse`). */
+            /** @description `conflict`: the request's nonce was already taken (sign the request again with another nonce), or the `id` was used for another content, or 20 operations of this wallet already wait for the approvers. `operation_waiting`: another operation of this wallet was prepared, did not succeed and is within its time; `waiting_operation_id` names it (`OperationWaitingResponse`). `wallet_busy`: another operation is using this wallet (`WalletBusyResponse`). */
             409: {
                 headers: {
                     [name: string]: unknown;

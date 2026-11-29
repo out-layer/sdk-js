@@ -1,9 +1,10 @@
 /** A refusal of the API or of this client's own checks. */
 export class CustodyError extends Error {
   /**
-   * On `operation_waiting` (409): the `id` of the wallet's operation that is
-   * prepared and not over. Relay it or read it by this id, or ask again once
-   * its ten minutes have ended. `undefined` on every other refusal.
+   * On `operation_waiting` (409): the `id` of the wallet's operation that was
+   * handed the enclave's half, did not succeed, and is within its ten
+   * minutes and 30 seconds more. Read it by this id and relay it if it is still wanted, or ask
+   * again once its time has ended. `undefined` on every other refusal.
    */
   readonly waitingOperationId?: string;
 

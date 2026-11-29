@@ -224,6 +224,21 @@ or its configuration. No API answer is a source for it: not the setup, and not
 `verifyTeeKey` is the statement check for the answer of
 `client.getWalletContractKey()`; `verifyNep413` is the signature check.
 
+`verifyPolicyStatement` is the same check for a policy. The owner cannot
+decrypt the ciphertext `client.policy.encrypt()` answers, or the one the
+contract holds, so both come with the plaintext (`policy_json`) and the
+keystore's statement that this ciphertext encrypts exactly that text for this
+wallet. Pass the answer of `client.policy.encrypt()` — or of
+`client.policy.open(encryptedData)`, with `encrypted_data` from your own
+`get_wallet_policy` view call — together with your wallet's key
+(`ed25519:<hex>`), the ciphertext, the keystore DAO and a NEAR RPC. It
+returns the plaintext once the signature holds and the DAO approves the
+keystore; read the policy from that text before the ciphertext is signed into
+`store_wallet_policy`. The statement also names the hash a locked policy's
+approvers vote on (`policy_hash`): an approver passes the `policy_update`
+approval's `request_data` with `policyHash` set to the `policy_hash` of the
+operation it signs, and reads the new policy only from the text returned.
+
 `collectSetup` refuses a key that is not the agent's key the API recorded.
 `client.getWalletContract()` reads the account and that public key back;
 it throws `NotFoundError` for a wallet with no wallet contract.
@@ -263,8 +278,9 @@ this wallet contract (`messageIsFor`), verifies the enclave's half against
 (an answer that names another id than the one asked for is refused: `ask` and
 `get` throw). A swap and a withdrawal to another chain are signed only when
 1Click's own quote of the deposit address is the operation (its `amountIn`
-is the operation's amount, and it names no `referral`), still waiting for
-its deposit, requested with a deadline (`quoteRequest.deadline`) ahead and no
+is the operation's amount, it names no `referral`, and its slippage is at
+most `maxSlippageBps`, 100 by default), still waiting for its deposit,
+requested with a deadline (`quoteRequest.deadline`) ahead and no
 further than 24 hours (the API asks for 600 seconds).
 Then it signs the agent's half, last, and relays. It returns where the
 operation stands:
@@ -277,8 +293,16 @@ operation stands:
 | `closed` | Ended with nothing sent, for `reason`: the vote was rejected or expired, an approval was not used within its 24 hours, a prepared request was not relayed within ten minutes, its transaction never reached the chain in that time, or the node refused it three times. |
 
 Asking again under the same id continues the same operation; the same id with
-another operation is refused. Usage against the policy's limits is counted
-when the request is prepared, and it is not given back. `ask`, `relay` and
+another operation is refused. A wallet has one prepared request at a time:
+while another operation was handed the enclave's half, did not succeed and
+is within its ten minutes and 30 seconds more, a new id is refused with a `CustodyError` whose
+`code` is `'operation_waiting'` and whose `waitingOperationId` names that
+operation. A `failed` operation, and one `closed` after it was handed the
+enclave's half, hold the wallet the same way. Read it with
+`contract.get(waitingOperationId)`, relay it if it is still wanted, or ask
+again once its time has ended; there is no cancel.
+Operations are run one after another. Usage against the policy's limits is
+counted when the request is prepared, and it is not given back. `ask`, `relay` and
 `get` are the steps of `run`, for an agent that drives them itself.
 
 An operation is one of six kinds. Amounts are decimal strings in the smallest

@@ -25,7 +25,13 @@ describe("the package's entry point", () => {
 
   it("holds a policy's ciphertext to the keystore's statement", async () => {
     expect(
-      policyStatement(POLICY.dao, POLICY.wallet, POLICY.blob_sha256, POLICY.policy_sha256),
+      policyStatement(
+        POLICY.dao,
+        POLICY.wallet,
+        POLICY.blob_sha256,
+        POLICY.policy_sha256,
+        POLICY.policy_hash,
+      ),
     ).toBe(POLICY.statement);
     expect(POLICY.statement.split('\n')[0]).toBe(POLICY_STATEMENT_TAG);
 
@@ -33,6 +39,7 @@ describe("the package's entry point", () => {
       policy_json: POLICY.policy_json,
       keystore_public_key: POLICY.public_key,
       policy_statement_signature: POLICY.signature,
+      policy_hash: POLICY.policy_hash,
     };
     const expected: PolicyStatementExpectation = {
       walletPubkey: POLICY.wallet,

@@ -126,6 +126,7 @@ describe("the keystore's statement over a policy", () => {
     policy_json: POLICY.policy_json,
     keystore_public_key: POLICY.public_key,
     policy_statement_signature: POLICY.signature,
+    policy_hash: POLICY.policy_hash,
   };
 
   /** An RPC that answers `is_keystore_approved` with `approved` and records what it was asked. */
@@ -148,7 +149,13 @@ describe("the keystore's statement over a policy", () => {
 
   it("is the keystore's text", () => {
     expect(
-      policyStatement(POLICY.dao, POLICY.wallet, POLICY.blob_sha256, POLICY.policy_sha256),
+      policyStatement(
+        POLICY.dao,
+        POLICY.wallet,
+        POLICY.blob_sha256,
+        POLICY.policy_sha256,
+        POLICY.policy_hash,
+      ),
     ).toBe(POLICY.statement);
   });
 
@@ -156,6 +163,14 @@ describe("the keystore's statement over a policy", () => {
     const { asked, fetch } = rpc(true);
     expect(await verifyPolicyStatement(answer, expected(fetch))).toBe(POLICY.policy_json);
     expect(asked).toHaveLength(1);
+    // held to the caller's own vote hash, the answer's is not needed
+    const { policy_hash: _, ...withoutVote } = answer;
+    expect(
+      await verifyPolicyStatement(withoutVote, {
+        ...expected(rpc(true).fetch),
+        policyHash: POLICY.policy_hash,
+      }),
+    ).toBe(POLICY.policy_json);
     expect(asked[0]).toMatchObject({
       request_type: 'call_function',
       finality: 'final',
@@ -187,6 +202,10 @@ describe("the keystore's statement over a policy", () => {
       ['a key of another scheme', { keystore_public_key: 'secp256k1:abc' }, {}],
       ['a signature cut short', { policy_statement_signature: POLICY.signature.slice(2) }, {}],
       ['no plaintext', { policy_json: undefined }, {}],
+      ['another vote hash', { policy_hash: '00'.repeat(32) }, {}],
+      ['no vote hash', { policy_hash: undefined }, {}],
+      ['a vote hash in capitals', { policy_hash: POLICY.policy_hash.toUpperCase() }, {}],
+      ['held to another vote hash', {}, { policyHash: 'ab'.repeat(32) }],
       [
         'a ciphertext without its padding',
         {},

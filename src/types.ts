@@ -5619,7 +5619,10 @@ export interface components {
             wallet_id: string;
             /** @description NEAR account that owns the policy. */
             controller: string;
+            /** @description Whether the wallet starts no operation: `true` when the contract's freeze flag is set (the owner's instant brake) or when the policy's own `frozen` is (see `EncryptPolicyRequest.frozen`). */
             frozen: boolean;
+            /** @description The policy's own `frozen` alone. A write built from this response sends it as `frozen` to keep the freeze; sending `false`, or leaving it out, lifts it. */
+            policy_frozen: boolean;
             /**
              * Format: int64
              * @description The policy's version on chain; the next `store_wallet_policy` carries this plus one. `0` for a policy stored before versions. Absent when the chain could not be read.
@@ -5669,6 +5672,8 @@ export interface components {
             webhook_url?: string;
             authorized_key_hashes?: string[];
             refund_addresses?: components["schemas"]["RefundAddresses"];
+            /** @description The policy's own freeze; absent is `false`. While it is `true` the wallet starts no operation, whatever the contract's freeze flag says. It changes only by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both wait for the approvers' quorum: a freeze the owner's key alone cannot lift when the threshold needs approvers other than the owner. The contract's `freeze_wallet` / `unfreeze_wallet` stay the owner's instant brake. */
+            frozen?: boolean;
         };
         /**
          * @description Where a failed cross-chain deposit refunds, per source chain: the

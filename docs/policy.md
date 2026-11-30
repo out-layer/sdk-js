@@ -150,7 +150,7 @@ The SDK does steps 1, 2, and 4. Step 3 is intentionally outside the SDK — it's
 ## Reading the current policy
 
 ```ts
-const { rules, approval, frozen, usage } = await client.policy.get();
+const { rules, approval, frozen, policy_frozen, usage } = await client.policy.get();
 
 // `usage` shows current accumulated spending against velocity limits:
 // { daily: { '*': '45000000000000000000000000' } } means 45 NEAR spent today
@@ -176,6 +176,16 @@ await account.functionCall({
 ```
 
 On the next operation, the keystore reads fresh policy from chain, sees `frozen: true`, and rejects. Unfreezing is the inverse (`unfreeze_wallet`).
+
+### A freeze in the policy
+
+The policy carries a freeze of its own: `frozen: true` in `client.policy.encrypt({ … })`.
+While it holds the wallet starts no operation, whatever the contract's flag says. It changes only
+by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both
+wait for the approvers' quorum: when that quorum needs approvers other than the controller,
+the controller's key alone cannot lift it. `policy.get()`
+answers `frozen` (either freeze) and `policy_frozen` (the policy's own); send
+`policy_frozen` back as `frozen` when you rewrite a policy and mean to keep it.
 
 ## Multisig (approval workflows)
 

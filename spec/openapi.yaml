@@ -10727,7 +10727,7 @@ components:
 
     PolicyResponse:
       type: object
-      required: [wallet_id, controller, frozen]
+      required: [wallet_id, controller, frozen, policy_frozen]
       properties:
         wallet_id:
           type: string
@@ -10736,6 +10736,16 @@ components:
           description: NEAR account that owns the policy.
         frozen:
           type: boolean
+          description: >-
+            Whether the wallet starts no operation: `true` when the contract's freeze
+            flag is set (the owner's instant brake) or when the policy's own
+            `frozen` is (see `EncryptPolicyRequest.frozen`).
+        policy_frozen:
+          type: boolean
+          description: >-
+            The policy's own `frozen` alone. A write built from this response
+            sends it as `frozen` to keep the freeze; sending `false`, or
+            leaving it out, lifts it.
         version:
           type: integer
           format: int64
@@ -10812,6 +10822,16 @@ components:
             type: string
         refund_addresses:
           $ref: '#/components/schemas/RefundAddresses'
+        frozen:
+          type: boolean
+          description: >-
+            The policy's own freeze; absent is `false`. While it is `true` the
+            wallet starts no operation, whatever the contract's freeze flag says. It changes only
+            by a policy write, so on a locked policy (`approval.locked`)
+            setting it and lifting it both wait for the approvers' quorum: a
+            freeze the owner's key alone cannot lift when the threshold needs
+            approvers other than the owner. The contract's
+            `freeze_wallet` / `unfreeze_wallet` stay the owner's instant brake.
 
     RefundAddresses:
       type: object

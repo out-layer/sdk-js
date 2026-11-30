@@ -80,16 +80,16 @@ async function main(): Promise<void> {
  *   - Node: use near-api-js KeyPair + nearAPI.utils.serialize.serialize(...)
  *
  * The signed message is:
- *   approve:{approval_id}:{request_hash}
+ *   approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}
  *
- * `request_hash` comes from the pending approval object's
- * `request_data` — exact format documented at docs/approvals.md.
+ * `wallet_pubkey`, `request_hash` and `valid_until` come from the approval's
+ * detail (`client.approvals.detail(id)`) — format documented at docs/approvals.md.
  */
 async function signApprovalWithNearWallet(
   approvalId: string,
   requestHash: string,
 ): Promise<Nep413Auth> {
-  console.log(`(stub) signing approve:${approvalId}:${requestHash}`);
+  console.log(`(stub) signing approve:${approvalId}:…:${requestHash}:…`);
   return {
     signature: 'ed25519:<base58_signature>',
     public_key: 'ed25519:<base58_pubkey>',

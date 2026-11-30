@@ -3865,8 +3865,8 @@ paths:
         an owner's session (`GET /wallet/v1/pending_approvals_by_pubkey`). The
         `wallet_pubkey` and `request_hash` are the values an approver binds
         into the NEP-413 vote message
-        (`approve:{id}:{wallet_pubkey}:{request_hash}` /
-        `reject:{id}:{wallet_pubkey}:{request_hash}`); the dashboard renders `op`.
+        (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` /
+        `reject:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`); the dashboard renders `op`.
       security: []
       parameters:
         - name: id
@@ -11027,7 +11027,7 @@ components:
     # ----- Approvals -----
     PendingApproval:
       type: object
-      required: [approval_id, type, request_data, request_hash, decision, required, approved, expires_at]
+      required: [approval_id, type, request_data, request_hash, decision, required, approved, expires_at, valid_until]
       properties:
         approval_id:
           type: string
@@ -11073,7 +11073,7 @@ components:
           type: string
           description: >-
             Canonical request hash to SIGN — approvers sign
-            `approve:{approval_id}:{wallet_pubkey}:{request_hash}` (see
+            `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` (see
             `Nep413Auth`), or have their wallet contract resolve it (see
             `ContractVoteAuth`).
         decision:
@@ -11088,6 +11088,13 @@ components:
         expires_at:
           type: string
           format: date-time
+        valid_until:
+          type: integer
+          format: int64
+          description: >-
+            `expires_at` in unix seconds: the end of the approval, the last
+            field of the vote's text. The keystore counts no vote from then
+            on, so a vote cannot be used after its approval has ended.
 
     PendingApprovalsResponse:
       type: object
@@ -11102,8 +11109,8 @@ components:
       type: object
       description: >-
         Public, read-only detail for one pending approval (`getApprovalDetail`).
-        Returns only non-sensitive metadata. `wallet_pubkey` + `request_hash` are
-        what an approver binds into its vote (see `Nep413Auth` and
+        Returns only non-sensitive metadata. `wallet_pubkey`, `request_hash` and
+        `valid_until` are what an approver binds into its vote (see `Nep413Auth` and
         `ContractVoteAuth`); the
         dashboard renders `op`.
       required:
@@ -11116,6 +11123,7 @@ components:
         - request_hash
         - wallet_pubkey
         - expires_at
+        - valid_until
         - created_at
         - approvers
       properties:
@@ -11154,6 +11162,13 @@ components:
         expires_at:
           type: string
           format: date-time
+        valid_until:
+          type: integer
+          format: int64
+          description: >-
+            `expires_at` in unix seconds: the end of the approval, the last
+            field of the vote's text. The keystore counts no vote from then
+            on, so a vote cannot be used after its approval has ended.
         created_at:
           type: string
           format: date-time
@@ -11185,10 +11200,11 @@ components:
       description: |
         NEP-413 signed authentication payload. The signed message binds the
         wallet's on-chain pubkey so a vote can't be replayed onto another wallet:
-        `approve:{approval_id}:{wallet_pubkey}:{request_hash}` for approve, or
-        `reject:{approval_id}:{wallet_pubkey}:{request_hash}` for reject. The
-        `wallet_pubkey` and `request_hash` come from `getApprovalDetail` (or
-        `listPendingApprovals`). `recipient` for the NEP-413 signature is the
+        `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` for approve, or
+        `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` for reject. The
+        `wallet_pubkey`, `request_hash` and `valid_until` come from
+        `getApprovalDetail` (or `listPendingApprovals`); no vote counts from
+        `valid_until` on. `recipient` for the NEP-413 signature is the
         wallet contract id.
       required: [signature, public_key, account_id, nonce]
       properties:
@@ -11207,8 +11223,8 @@ components:
         A vote from an approver without access keys: a NEP-616 wallet contract
         owned by an EVM key or a passkey. `authorization` is the blob the
         approver's wallet resolves, sent verbatim; its payload must be the same
-        string a key holder signs, `approve:{approval_id}:{wallet_pubkey}:{request_hash}`
-        or `reject:{approval_id}:{wallet_pubkey}:{request_hash}`.
+        string a key holder signs, `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
+        or `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
 
         Accepted only from an account running a wallet build this deployment
         lists. The coordinator calls `w_is_signature_allowed` and

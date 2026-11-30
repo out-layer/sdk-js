@@ -256,8 +256,8 @@ export class ApprovalsAPI {
 
   /**
    * Fetch one pending approval's detail (public, read-only). Returns the
-   * `wallet_pubkey` + `request_hash` an approver must bind into the NEP-413
-   * vote message (`approve:{id}:{wallet_pubkey}:{request_hash}`), and the
+   * `wallet_pubkey`, `request_hash` and `valid_until` an approver must bind into
+   * the NEP-413 vote message (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`), and the
    * canonical `op` to render. Use before {@link approve} to build the signature.
    */
   detail(approvalId: string): Promise<ApprovalDetail> {

@@ -42,14 +42,19 @@ for (const a of approvals) {
 
 ## Approving
 
-Approvers sign a NEP-413 message of the form `approve:{approval_id}:{wallet_pubkey}:{request_hash}` with their NEAR wallet (`wallet_pubkey` and `request_hash` come from the approval's detail). The signature is sent in the request body — **no API key required** (the signature itself is the auth).
+Approvers sign a NEP-413 message of the form `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` with their NEAR wallet (`wallet_pubkey`, `request_hash` and `valid_until` come from the approval's detail). `valid_until` is the approval's end in unix seconds: the keystore counts no vote after it, so a vote cannot be used once its approval has ended. Before signing, check that `valid_until` is after now and at most 24 hours (plus 5 minutes) ahead: an end further away is not one an approval has, and a vote for it could be held back and used later. The signature is sent in the request body — **no API key required** (the signature itself is the auth).
 
 ```ts
 import { OutlayerClient } from '@outlayer/sdk';
 import { signMessage } from 'near-api-js/lib/utils'; // or your preferred signer
 
-// 1. Build the NEP-413 message
-const message = `approve:${approval.approval_id}:${approval.wallet_pubkey}:${approval.request_hash}`;
+// 1. Build the NEP-413 message from the approval's detail
+const detail = await client.approvals.detail(approval.approval_id);
+const now = Math.floor(Date.now() / 1000);
+if (!(detail.valid_until > now && detail.valid_until <= now + 86_400 + 300)) {
+  throw new Error('the approval names an end it cannot have; do not sign');
+}
+const message = `approve:${detail.id}:${detail.wallet_pubkey}:${detail.request_hash}:${detail.valid_until}`;
 const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 // 2. Sign with the approver's NEAR key (in browser: use NEAR Wallet Selector; in Node: keystore)
@@ -101,8 +106,10 @@ const selector = await setupWalletSelector({
 // User connects their wallet
 const wallet = await selector.wallet();
 
-// Sign the NEP-413 message
-const message = `approve:${approvalId}:${walletPubkey}:${requestHash}`;
+// Sign the NEP-413 message, built from the approval's detail
+const { wallet_pubkey: walletPubkey, request_hash: requestHash, valid_until: validUntil } =
+  await client.approvals.detail(approvalId);
+const message = `approve:${approvalId}:${walletPubkey}:${requestHash}:${validUntil}`;
 const nonce = ...; // 32 random bytes, base64
 const signed = await wallet.signMessage({
   message,

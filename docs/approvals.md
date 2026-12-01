@@ -42,19 +42,16 @@ for (const a of approvals) {
 
 ## Approving
 
-Approvers sign a NEP-413 message of the form `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` with their NEAR wallet (`wallet_pubkey`, `request_hash` and `valid_until` come from the approval's detail). `valid_until` is the approval's end in unix seconds: the keystore counts no vote after it, so a vote cannot be used once its approval has ended. Before signing, check that `valid_until` is after now and at most 24 hours (plus 5 minutes) ahead: an end further away is not one an approval has, and a vote for it could be held back and used later. The signature is sent in the request body — **no API key required** (the signature itself is the auth).
+Approvers sign a NEP-413 message of the form `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` with their NEAR wallet (`wallet_pubkey`, `request_hash` and `valid_until` come from the approval's detail). `valid_until` is the approval's end in unix seconds: the keystore counts no vote after it, so a vote cannot be used once its approval has ended. For a `policy_update`, also check that its `version` is the one the contract stores next (`get_wallet_policy` version plus one): a vote for another version is a vote on another state of the wallet. Before signing, check that `valid_until` is the approval's `expires_at` in whole seconds, after now and at most 24 hours (plus 5 minutes) ahead: an end further away is not one an approval has, and a vote for it could be held back and used later. The signature is sent in the request body — **no API key required** (the signature itself is the auth).
+
+`approvalVoteText` builds that text and makes those checks on `valid_until`; it throws when one fails.
 
 ```ts
-import { OutlayerClient } from '@outlayer/sdk';
-import { signMessage } from 'near-api-js/lib/utils'; // or your preferred signer
+import { OutlayerClient, approvalVoteText } from '@outlayer/sdk';
 
 // 1. Build the NEP-413 message from the approval's detail
 const detail = await client.approvals.detail(approval.approval_id);
-const now = Math.floor(Date.now() / 1000);
-if (!(detail.valid_until > now && detail.valid_until <= now + 86_400 + 300)) {
-  throw new Error('the approval names an end it cannot have; do not sign');
-}
-const message = `approve:${detail.id}:${detail.wallet_pubkey}:${detail.request_hash}:${detail.valid_until}`;
+const message = approvalVoteText('approve', detail); // throws on an end the approval cannot have
 const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 // 2. Sign with the approver's NEAR key (in browser: use NEAR Wallet Selector; in Node: keystore)
@@ -79,7 +76,7 @@ When the approval count reaches `required`, the original action auto-executes. T
 
 ## Rejecting
 
-Same pattern, with an optional `reason`:
+Same pattern, over `approvalVoteText('reject', detail)`, with an optional `reason`:
 
 ```ts
 await client.approvals.reject(approval.approval_id, {
@@ -90,11 +87,12 @@ await client.approvals.reject(approval.approval_id, {
 }, 'destination not recognized');
 ```
 
-A single rejection from any approver doesn't immediately kill the request — the policy can configure that behavior. By default, the request stays open until either the threshold is met, all approvers reject, or it expires.
+A single valid rejection from any approver the policy lists vetoes the request: it is not carried out.
 
 ## Browser integration: NEAR Wallet Selector
 
 ```ts
+import { approvalVoteText } from '@outlayer/sdk';
 import { setupWalletSelector } from '@near-wallet-selector/core';
 import { setupMyNearWallet } from '@near-wallet-selector/my-near-wallet';
 
@@ -106,10 +104,8 @@ const selector = await setupWalletSelector({
 // User connects their wallet
 const wallet = await selector.wallet();
 
-// Sign the NEP-413 message, built from the approval's detail
-const { wallet_pubkey: walletPubkey, request_hash: requestHash, valid_until: validUntil } =
-  await client.approvals.detail(approvalId);
-const message = `approve:${approvalId}:${walletPubkey}:${requestHash}:${validUntil}`;
+// Sign the NEP-413 message, built from the approval's detail (throws on an end it cannot have)
+const message = approvalVoteText('approve', await client.approvals.detail(approvalId));
 const nonce = ...; // 32 random bytes, base64
 const signed = await wallet.signMessage({
   message,

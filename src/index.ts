@@ -118,6 +118,9 @@ export type { ApiErrorCode, ErrorCode, KeyRefusalReason } from './errors.js';
 export type { ClientOptions, Network, RetryConfig, UnauthenticatedOptions } from './http.js';
 
 export * as inbox from './inbox.js';
+
+export { APPROVAL_WINDOW_SECS, VOTE_CLOCK_MARGIN_SECS, approvalVoteText } from './vote.js';
+export type { VoteSubject } from './vote.js';
 export { NETWORK_BASE_URLS } from './http.js';
 
 export { SEALED_FORMAT, getEncryptionPubkey, sealTo } from './seal.js';

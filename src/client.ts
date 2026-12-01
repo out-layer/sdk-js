@@ -219,21 +219,55 @@ export class PolicyAPI {
    * other. Sending the result from anywhere else is refused on chain, which is
    * what stops a signature read off the chain being filed again by a stranger.
    *
-   * The answer is either a `SignedPolicy` — pass its `version` and `locked`
-   * to `store_wallet_policy` exactly as answered, both are inside the
-   * signature — or, when the policy on chain is locked (`approval.locked`),
-   * a `PolicyUpdatePending` (`status: 'pending_approval'`): the current
-   * policy's approvers vote on `approval_id`, and once the threshold is met
-   * the signature is on `requests.get(request_id)` (`result`).
+   * `unfreeze` asks the write to lift the contract's freeze too. While the
+   * policy is locked it is the way a frozen wallet is unfrozen: the
+   * approvers vote on it with the rest of the change, and the lock stays.
+   *
+   * The answer is either a `SignedPolicy` — pass its `version`, `locked`,
+   * `unfreeze` and `valid_until` to `store_wallet_policy` exactly as
+   * answered, all four are inside the signature — or, when the policy on
+   * chain is locked (`approval.locked`), a `PolicyUpdatePending`
+   * (`status: 'pending_approval'`): the current policy's approvers vote on
+   * `approval_id`, and once the threshold is met the signature is on
+   * `requests.get(request_id)` (`result`), with the same four fields.
    */
-  sign(encryptedData: string, caller: string): Promise<SignPolicyResponse> {
-    return runWithRetry(
+  async sign(
+    encryptedData: string,
+    caller: string,
+    options: { unfreeze?: boolean } = {},
+  ): Promise<SignPolicyResponse> {
+    const unfreeze = options.unfreeze ?? false;
+    const answer = await runWithRetry(
       () =>
         this.client.POST('/wallet/v1/sign-policy', {
-          body: { encrypted_data: encryptedData, caller },
+          body: { encrypted_data: encryptedData, caller, unfreeze },
         }),
       this.retry,
     );
+    // The answer's unfreeze is signed and goes to the contract as answered: one
+    // other than asked would lift, or keep, a freeze nobody asked about.
+    // A held write says so in `status` and carries no signature; a signed one has no `status`.
+    const shape = answer as {
+      status?: unknown;
+      signature_hex?: unknown;
+      unfreeze?: unknown;
+      request_data?: unknown;
+    };
+    const held = shape.status === 'pending_approval';
+    if (held ? shape.signature_hex !== undefined : shape.status !== undefined) {
+      throw new Error(
+        'sign-policy answered neither a signed write nor one held for approval: do not store this write',
+      );
+    }
+    const answered = held
+      ? (shape.request_data as { unfreeze?: unknown } | undefined)?.unfreeze
+      : shape.unfreeze;
+    if (answered !== unfreeze) {
+      throw new Error(
+        `sign-policy answered unfreeze ${String(answered)}, but ${String(unfreeze)} was asked: do not store this write`,
+      );
+    }
+    return answer;
   }
 
   invalidateCache(walletId: string): Promise<void> {

@@ -2039,7 +2039,8 @@ export interface paths {
          *     `version` and `locked` are the policy's state on chain: the version
          *     the next `store_wallet_policy` must exceed by one, and whether that
          *     write (and a delete) needs the approvers' quorum. Both absent when the
-         *     chain could not be read.
+         *     chain could not be read, and when the wallet has no policy
+         *     (`policy: none`).
          *
          *     A response that carries `version` describes ONE record of the chain,
          *     read at the newest block when the call is made: `rules`, `approval`,
@@ -2047,8 +2048,9 @@ export interface paths {
          *     `frozen` are that record's, so a policy stored a moment ago reads back
          *     as stored, with nothing to invalidate first. An RPC node a block behind
          *     can still answer the previous record for a moment: compare what you
-         *     wrote and retry on a mismatch. A response without `version` could not
-         *     read the chain and answers the coordinator's last copy. A record the
+         *     wrote and retry on a mismatch. A response without `version` has no
+         *     policy (`policy: none`) or could not read the chain and answers the
+         *     coordinator's last copy. A record the
          *     keystore could not decrypt is an error (`503` when the keystore is
          *     unavailable), never a version without its rules.
          */
@@ -2129,13 +2131,15 @@ export interface paths {
         /**
          * Sign an encrypted policy (for on-chain submission)
          * @description The keystore signs the message the contract rebuilds —
-         *     `store_wallet_policy:v2:{wallet_pubkey}:{version}:{locked}:{valid_until}:{len}:{encrypted_data}:{caller}` —
+         *     `store_wallet_policy:v3:{wallet_pubkey}:{version}:{locked}:{unfreeze}:{valid_until}:{len}:{encrypted_data}:{caller}` —
          *     with the wallet's key. The signature, the encrypted data, the public
-         *     key, and the `version`, `locked` and `valid_until` the answer carries
-         *     form the payload for the on-chain `store_wallet_policy(...)` call:
-         *     pass all three exactly as answered, they are inside the signature.
-         *     `valid_until` is seven days from signing; the contract refuses the
-         *     signature after it.
+         *     key, and the `version`, `locked`, `unfreeze` and `valid_until` the
+         *     answer carries form the payload for the on-chain
+         *     `store_wallet_policy(...)` call: pass all four exactly as answered,
+         *     they are inside the signature.
+         *     `valid_until` is seven days from signing — for a write the approvers
+         *     released, at most one day past the end of their approval; the
+         *     contract refuses the signature after it.
          *
          *     `caller` is the account that will SEND that call, and it is signed: the
          *     answer works for that account and no other. Sending the prepared payload
@@ -2157,7 +2161,7 @@ export interface paths {
          *     `request_data`. Once the threshold
          *     is met the signature is on `GET /wallet/v1/requests/{request_id}`
          *     (`status: success`, `result.wallet_signature`, `version`,
-         *     `locked`, `valid_until`, `encrypted_data`); the owner sends
+         *     `locked`, `unfreeze`, `valid_until`, `encrypted_data`); the owner sends
          *     `store_wallet_policy` with it, within `valid_until`. A vote the keystore does not count, or a policy that moved
          *     on under the approval, fails the request with the keystore's words.
          *     The first policy of a wallet, and any write over an unlocked policy,
@@ -2296,7 +2300,7 @@ export interface paths {
          *     by IP. The approvals waiting on a wallet are listed to the wallet's
          *     own key (`GET /wallet/v1/pending_approvals`) and to its owner inside
          *     an owner's session (`GET /wallet/v1/pending_approvals_by_pubkey`). The
-         *     `wallet_pubkey` and `request_hash` are the values an approver binds
+         *     `wallet_pubkey`, `request_hash` and `valid_until` are the values an approver binds
          *     into the NEP-413 vote message
          *     (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` /
          *     `reject:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`); the dashboard renders `op`.
@@ -5467,10 +5471,12 @@ export interface components {
              *     later `store_wallet_policy` — including the one that clears this
              *     flag — and every `delete_wallet_policy` waits for `threshold`
              *     votes (`signPolicy` answers `pending_approval`). The owner alone
-             *     can set it, as a tightening, and cannot clear it. Freezing and
-             *     unfreezing are not policy writes and stay the owner's. Accepted
-             *     only with a reachable quorum: `threshold` ≥ 1 and at least that
-             *     many approvers with an `id`.
+             *     can set it, as a tightening, and cannot clear it. Freezing stays
+             *     the owner's (`freeze_wallet`); while the lock holds, the freeze is
+             *     lifted only by a policy write with `unfreeze`, under the quorum.
+             *     Accepted only with a reachable quorum — `threshold` ≥ 1 and at
+             *     least that many approvers with an `id` — and only when the
+             *     account storing the policy is none of the approvers.
              */
             locked?: boolean;
             /**
@@ -5623,9 +5629,11 @@ export interface components {
             frozen: boolean;
             /** @description The policy's own `frozen` alone. A write built from this response sends it as `frozen` to keep the freeze; sending `false`, or leaving it out, lifts it. */
             policy_frozen: boolean;
+            /** @description The contract's freeze alone (`freeze_wallet`): `unfreeze_wallet` lifts it, except while the policy is locked; then a policy write with `unfreeze`, which the approvers' quorum decides, lifts it and the lock stays. */
+            contract_frozen: boolean;
             /**
              * Format: int64
-             * @description The policy's version on chain; the next `store_wallet_policy` carries this plus one. `0` for a policy stored before versions. Absent when the chain could not be read.
+             * @description The policy's version on chain; the next `store_wallet_policy` carries this plus one. `0` for a policy stored before versions. Absent when the chain could not be read, and when the wallet has no policy: the next write then continues a deleted policy's versions, so take its version from `sign-policy`.
              */
             version?: number;
             /** @description Whether the next policy write and the delete need the approvers' quorum (`approval.locked` of the stored policy, as the contract holds it). Absent when the chain could not be read. */
@@ -5672,7 +5680,7 @@ export interface components {
             webhook_url?: string;
             authorized_key_hashes?: string[];
             refund_addresses?: components["schemas"]["RefundAddresses"];
-            /** @description The policy's own freeze; absent is `false`. While it is `true` the wallet starts no operation, whatever the contract's freeze flag says. It changes only by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both wait for the approvers' quorum: a freeze the owner's key alone cannot lift when the threshold needs approvers other than the owner. The contract's `freeze_wallet` / `unfreeze_wallet` stay the owner's instant brake. */
+            /** @description The policy's own freeze; absent is `false`. While it is `true` the wallet starts no operation, whatever the contract's freeze flag says. It changes only by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both wait for the approvers' quorum, in which the owner has no vote (a lock naming the owner is refused when it is stored). The contract's `freeze_wallet` is the owner's instant brake; under a lock it is lifted by a policy write with `unfreeze`, under the quorum. */
             frozen?: boolean;
         };
         /**
@@ -5728,6 +5736,8 @@ export interface components {
              *     the signature is usable by that account only.
              */
             caller: string;
+            /** @description The write also lifts the contract's freeze (`freeze_wallet`); absent is `false`. Under a lock the approvers vote on it with the rest of the write, and it is how a locked wallet is unfrozen: the contract refuses `unfreeze_wallet` while the policy is locked, and the lock stays. */
+            unfreeze?: boolean;
         };
         /** @description The signature, or — when the policy on chain is locked — the approval the write waits on. Told apart by `status`: a signature has none. */
         SignPolicyResponse: components["schemas"]["SignedPolicy"] | components["schemas"]["PolicyUpdatePending"];
@@ -5741,9 +5751,11 @@ export interface components {
             version: number;
             /** @description The new policy's `approval.locked`, as the keystore read it from the plaintext. `store_wallet_policy` must be called with exactly this; it is inside the signature. */
             locked: boolean;
+            /** @description Whether the write lifts the contract's freeze, as asked. `store_wallet_policy` must be called with exactly this; it is inside the signature. */
+            unfreeze: boolean;
             /**
              * Format: int64
-             * @description Unix seconds after which the contract refuses this signature — seven days from signing. `store_wallet_policy` must be called with exactly this; it is inside the signature.
+             * @description Unix seconds after which the contract refuses this signature — seven days from signing, and for a write the approvers released at most one day past the end of their approval. `store_wallet_policy` must be called with exactly this; it is inside the signature.
              */
             valid_until: number;
             /** @description sha256 (hex) of the new policy's canonical plaintext. */
@@ -5758,13 +5770,13 @@ export interface components {
             approval_id: string;
             /**
              * Format: uuid
-             * @description Where the signature appears once the threshold is met: `GET /wallet/v1/requests/{request_id}` → `status: success`, `result` = `{wallet_signature, public_key_hex, wallet_pubkey, version, locked, valid_until, policy_hash, request_hash, encrypted_data, caller}`. `status: failed` with `result.error` when the keystore refused the votes or the policy moved on.
+             * @description Where the signature appears once the threshold is met: `GET /wallet/v1/requests/{request_id}` → `status: success`, `result` = `{wallet_signature, public_key_hex, wallet_pubkey, version, locked, unfreeze, valid_until, policy_hash, request_hash, encrypted_data, caller}`. `status: failed` with `result.error` when the keystore refused the votes or the policy moved on.
              */
             request_id: string;
-            /** @description The `policy_update` operation hash the approvers sign (see `Nep413Auth`): `{wallet_pubkey, policy_hash, version, locked, caller}`, canonical. */
+            /** @description The `policy_update` operation hash the approvers sign (see `Nep413Auth`): `{kind: "policy_update", wallet_pubkey, policy_hash, version, locked, unfreeze, replaces_updated_at, caller}`, canonical. `replaces_updated_at` is the policy entry's `updated_at` on chain (nanoseconds, a decimal string): the votes are on that state, and a write or a freeze after it leaves them counting for nothing. */
             request_hash: string;
             required_approvals: number;
-            /** @description What the approvers are approving: `policy_hash`, `version`, `locked`, `caller`, `wallet_pubkey`, `encrypted_data`, and `policy_json` (the new policy's plaintext, byte for byte) with `keystore_public_key` and `policy_statement_signature`, the keystore's statement over it. An approver shows `policy_json` only when that statement verifies with the `policy_hash` of the operation it signs. */
+            /** @description What the approvers are approving: `policy_hash`, `version`, `locked`, `unfreeze` (the write also lifts the contract's freeze), `caller`, `wallet_pubkey`, `encrypted_data`, and `policy_json` (the new policy's plaintext, byte for byte) with `keystore_public_key` and `policy_statement_signature`, the keystore's statement over it. An approver shows `policy_json` only when that statement verifies with the `policy_hash` of the operation it signs. `in_force` is the policy the change replaces, the same way: `encrypted_data` (its ciphertext on chain), `policy_json`, `keystore_public_key`, `policy_statement_signature` and `policy_hash`; an approver reads it only when that ciphertext is the one on chain and the statement verifies, to say what the change does to the policy in force, its freeze included. */
             request_data: {
                 [key: string]: unknown;
             };
@@ -5807,7 +5819,7 @@ export interface components {
             expires_at: string;
             /**
              * Format: int64
-             * @description `expires_at` in unix seconds: the end of the approval, the last field of the vote's text. The keystore counts no vote from then on, so a vote cannot be used after its approval has ended.
+             * @description `expires_at` in unix seconds: the end of the approval, the last field of the vote's text. The keystore counts no vote from then on by its own clock, which its host supplies, so a vote cannot be used after its approval has ended.
              */
             valid_until: number;
         };
@@ -5841,7 +5853,7 @@ export interface components {
             expires_at: string;
             /**
              * Format: int64
-             * @description `expires_at` in unix seconds: the end of the approval, the last field of the vote's text. The keystore counts no vote from then on, so a vote cannot be used after its approval has ended.
+             * @description `expires_at` in unix seconds: the end of the approval, the last field of the vote's text. The keystore counts no vote from then on by its own clock, which its host supplies, so a vote cannot be used after its approval has ended.
              */
             valid_until: number;
             /** Format: date-time */
@@ -5869,8 +5881,11 @@ export interface components {
          *     `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` for reject. The
          *     `wallet_pubkey`, `request_hash` and `valid_until` come from
          *     `getApprovalDetail` (or `listPendingApprovals`); no vote counts from
-         *     `valid_until` on. `recipient` for the NEP-413 signature is the
-         *     wallet contract id.
+         *     `valid_until` on. Sign only a `valid_until` that equals the approval's
+         *     `expires_at` and lies within the next 24 hours: the keystore counts a
+         *     vote from 24 hours before its end, so a vote for a later end is one
+         *     the API could hold back and use then. `recipient` for the NEP-413
+         *     signature is the wallet contract id.
          */
         Nep413Auth: {
             signature: string;
@@ -5883,7 +5898,8 @@ export interface components {
          *     owned by an EVM key or a passkey. `authorization` is the blob the
          *     approver's wallet resolves, sent verbatim; its payload must be the same
          *     string a key holder signs, `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
-         *     or `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
+         *     or `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`,
+         *     with a `valid_until` checked as `Nep413Auth` says.
          *
          *     Accepted only from an account running a wallet build this deployment
          *     lists. The coordinator calls `w_is_signature_allowed` and
@@ -10176,7 +10192,8 @@ export interface operations {
              * @description `already_approved`: this account has already voted on this
              *     approval, approve or reject. One vote per account.
              *     `conflict`: the approval is no longer pending (approved, rejected
-             *     or expired); the message names its state. Stop; do not retry.
+             *     or expired) or its `valid_until` has passed; the message names its
+             *     state. Stop; do not retry.
              */
             409: {
                 headers: {
@@ -10263,7 +10280,8 @@ export interface operations {
              *     approval. One vote per account; a repeated NO vote is answered
              *     `200` (see above).
              *     `conflict`: the approval is no longer pending (approved, rejected
-             *     or expired); the message names its state. Stop; do not retry.
+             *     or expired) or its `valid_until` has passed; the message names its
+             *     state. Stop; do not retry.
              */
             409: {
                 headers: {

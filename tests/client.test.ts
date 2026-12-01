@@ -1298,13 +1298,73 @@ describe('client.policy', () => {
     server.use(
       http.post(`${BASE}/wallet/v1/sign-policy`, async ({ request }) => {
         receivedBody = await request.json();
-        return HttpResponse.json({ signature_hex: 'deadbeef', public_key_hex: 'abc' });
+        const asked = (receivedBody as { unfreeze: boolean }).unfreeze;
+        return HttpResponse.json({
+          signature_hex: 'deadbeef',
+          public_key_hex: 'abc',
+          unfreeze: asked,
+        });
       }),
     );
     const client = new OutlayerClient({ apiKey });
     const r = await client.policy.sign('AAAA', 'alice.testnet');
-    expect(receivedBody).toEqual({ encrypted_data: 'AAAA', caller: 'alice.testnet' });
+    expect(receivedBody).toEqual({
+      encrypted_data: 'AAAA',
+      caller: 'alice.testnet',
+      unfreeze: false,
+    });
     expect(r.signature_hex).toBe('deadbeef');
+    await client.policy.sign('AAAA', 'alice.testnet', { unfreeze: true });
+    expect(receivedBody).toEqual({
+      encrypted_data: 'AAAA',
+      caller: 'alice.testnet',
+      unfreeze: true,
+    });
+  });
+
+  it('sign() refuses an answer that is both signed and held, or neither', async () => {
+    const client = new OutlayerClient({ apiKey });
+    for (const answer of [
+      {
+        status: 'x',
+        request_data: { unfreeze: false },
+        signature_hex: 'deadbeef',
+        public_key_hex: 'abc',
+        unfreeze: true,
+      },
+      {
+        status: 'pending_approval',
+        request_data: { unfreeze: false },
+        signature_hex: 'deadbeef',
+        unfreeze: true,
+      },
+    ]) {
+      server.use(http.post(`${BASE}/wallet/v1/sign-policy`, () => HttpResponse.json(answer)));
+      await expect(client.policy.sign('AAAA', 'alice.testnet')).rejects.toThrow(
+        /neither a signed write nor one held/,
+      );
+    }
+  });
+
+  it('sign() refuses an answer whose unfreeze is not the one asked', async () => {
+    const client = new OutlayerClient({ apiKey });
+    for (const answer of [
+      { signature_hex: 'deadbeef', public_key_hex: 'abc', unfreeze: true },
+      { signature_hex: 'deadbeef', public_key_hex: 'abc' },
+      {
+        status: 'pending_approval',
+        approval_id: 'a',
+        request_id: 'r',
+        request_hash: 'h',
+        required_approvals: 2,
+        request_data: { unfreeze: true },
+      },
+    ]) {
+      server.use(http.post(`${BASE}/wallet/v1/sign-policy`, () => HttpResponse.json(answer)));
+      await expect(client.policy.sign('AAAA', 'alice.testnet')).rejects.toThrow(
+        /answered unfreeze .* but false was asked/,
+      );
+    }
   });
 
   it('invalidateCache() POSTs wallet_id and resolves to undefined', async () => {

@@ -4,8 +4,28 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] — 2026-12-01
+
+### Changed
+
+- **Breaking:** an approver's vote text has a fifth field,
+  `{vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`; a vote
+  signed over the four-field text is refused. Approvals carry `valid_until`.
+- **Breaking:** `policy.sign` sends `unfreeze` (default `false`) and throws
+  when the answer's `unfreeze` is not the one asked, or when the answer is
+  neither a signed write nor one held for approval. Pass `unfreeze` to
+  `store_wallet_policy` as answered.
+
 ### Added
 
+- `policy.sign(encryptedData, caller, { unfreeze })`: the write also lifts
+  the contract's freeze (under a lock, with the approvers' quorum).
+  `policy.encrypt` takes `frozen`; `policy.get()` answers `policy_frozen` and
+  `contract_frozen`.
+- `approvalVoteText(vote, detail)`: the text an approver signs for a vote,
+  `{vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`. It throws
+  when `valid_until` is missing, has passed, lies more than 24 hours (plus
+  5 minutes) ahead, or is not the approval's `expires_at` in whole seconds.
 - Agent On-chain custody. On `OutlayerClient`: `getWalletContractKey()`,
   `putWalletContract(accountId)` and `getWalletContract()` (types
   `WalletContractKeyResponse`, `WalletContractResponse`). `AgentKey` and

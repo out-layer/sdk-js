@@ -73,17 +73,21 @@ const encrypted = await client.policy.encrypt({
   rules: policy.rules,
 });
 
-// 2. Get a signature from the keystore (proves key ownership)
-const sig = await client.policy.sign(encrypted.encrypted_base64);
+// 2. Get a signature from the keystore for the account that will send the transaction
+const sig = await client.policy.sign(encrypted.encrypted_base64, 'controller.near');
 
-// 3. Submit `store_wallet_policy` on-chain (your controller account pays storage)
+// 3. Submit `store_wallet_policy` on-chain from that account (it pays storage)
 //    Use near-api-js, near-cli, or your favorite NEAR client to call:
 //
 //    outlayer.near::store_wallet_policy({
 //      wallet_pubkey: encrypted.wallet_pubkey,
 //      encrypted_data: encrypted.encrypted_base64,
-//      signature: sig.signature_hex,
+//      wallet_signature: sig.signature_hex,
+//      version: sig.version, locked: sig.locked,
+//      unfreeze: sig.unfreeze, valid_until: sig.valid_until,
 //    })
+
+//    A freeze moves the policy's version on: a write signed before it is refused, sign again.
 
 // 4. Tell the coordinator to drop its negative-policy cache
 await client.policy.invalidateCache(walletId);

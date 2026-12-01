@@ -123,9 +123,12 @@ const encrypted = await client.policy.encrypt({
 });
 // → { encrypted_base64, wallet_pubkey }
 
-// 2. Sign it (keystore signs SHA256(encrypted) with the wallet's key)
-const sig = await client.policy.sign(encrypted.encrypted_base64);
-// → { signature_hex, public_key_hex }
+// 2. Sign it for the account that will send the transaction
+const sig = await client.policy.sign(encrypted.encrypted_base64, 'controller.near');
+// → { signature_hex, public_key_hex, version, locked, unfreeze, valid_until, policy_hash }
+//   (or `status: 'pending_approval'` when the policy on chain is locked)
+
+if ('status' in sig) throw new Error(`locked: the approvers decide approval ${sig.approval_id}`);
 
 // 3. Submit on-chain (your controller account, via near-api-js)
 const near = await connect({ networkId: 'mainnet', keyStore: ... });
@@ -136,7 +139,12 @@ await account.functionCall({
   args: {
     wallet_pubkey: encrypted.wallet_pubkey,
     encrypted_data: encrypted.encrypted_base64,
-    signature: sig.signature_hex,
+    wallet_signature: sig.signature_hex,
+    // inside the signature: pass exactly as answered
+    version: sig.version,
+    locked: sig.locked,
+    unfreeze: sig.unfreeze,
+    valid_until: sig.valid_until,
   },
   attachedDeposit: '50000000000000000000000', // 0.05 NEAR storage deposit
 });
@@ -150,7 +158,7 @@ The SDK does steps 1, 2, and 4. Step 3 is intentionally outside the SDK — it's
 ## Reading the current policy
 
 ```ts
-const { rules, approval, frozen, policy_frozen, usage } = await client.policy.get();
+const { rules, approval, frozen, policy_frozen, contract_frozen, usage } = await client.policy.get();
 
 // `usage` shows current accumulated spending against velocity limits:
 // { daily: { '*': '45000000000000000000000000' } } means 45 NEAR spent today
@@ -175,17 +183,21 @@ await account.functionCall({
 });
 ```
 
-On the next operation, the keystore reads fresh policy from chain, sees `frozen: true`, and rejects. Unfreezing is the inverse (`unfreeze_wallet`).
+On the next operation, the keystore reads fresh policy from chain, sees `frozen: true`, and rejects. A freeze also moves the policy's version on, so a policy write signed before it is refused on chain (`policy version is N`): sign it again. Unfreezing is the inverse (`unfreeze_wallet`), except while the policy is locked (`approval.locked`): then the contract refuses it, and the freeze is lifted by a policy write signed with `unfreeze` — `sign-policy` with `"unfreeze": true`, which the approvers vote on with the rest of the change, and `store_wallet_policy` with the `unfreeze` the answer carries. The lock stays. A lock guards against the controller's own key, so that key does not lift a freeze under it.
 
 ### A freeze in the policy
 
 The policy carries a freeze of its own: `frozen: true` in `client.policy.encrypt({ … })`.
 While it holds the wallet starts no operation, whatever the contract's flag says. It changes only
 by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both
-wait for the approvers' quorum: when that quorum needs approvers other than the controller,
-the controller's key alone cannot lift it. `policy.get()`
-answers `frozen` (either freeze) and `policy_frozen` (the policy's own); send
-`policy_frozen` back as `frozen` when you rewrite a policy and mean to keep it.
+wait for the approvers' quorum. The controller is not one of a lock's approvers: the keystore
+refuses a lock that names the account storing it, when the lock is
+stored; a lock already on chain keeps the approvers it was stored with until its next write. `policy.get()` answers `frozen` (either freeze),
+`policy_frozen` (the policy's own) and `contract_frozen` (the contract's); send
+`policy_frozen` back as `frozen` when you rewrite a policy and mean to keep it. The answer
+is the API's copy: before a rewrite that must keep a freeze, take `encrypted_data` from your
+own `get_wallet_policy` view call, open it with `client.policy.open(encryptedData)` and pass
+the answer to `verifyPolicyStatement`; its text is the policy in force.
 
 ## Multisig (approval workflows)
 

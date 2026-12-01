@@ -521,7 +521,7 @@ try {
   if (err instanceof PolicyDeniedError) {
     console.log('Policy rejected:', err.message);
   } else if (err instanceof WalletFrozenError) {
-    console.log('Wallet is frozen by the controller');
+    console.log('Wallet is frozen, by its owner or by its policy');
   } else {
     throw err;
   }

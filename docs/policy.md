@@ -133,6 +133,11 @@ if ('status' in sig) throw new Error(`locked: the approvers decide approval ${si
 // 3. Submit on-chain (your controller account, via near-api-js)
 const near = await connect({ networkId: 'mainnet', keyStore: ... });
 const account = await near.account('controller.near');
+const storageDepositYocto = await account.viewFunction({
+  contractId: 'outlayer.near',
+  methodName: 'estimate_wallet_policy_cost',
+  args: { wallet_pubkey: encrypted.wallet_pubkey, encrypted_data: encrypted.encrypted_base64 },
+});
 await account.functionCall({
   contractId: 'outlayer.near',
   methodName: 'store_wallet_policy',
@@ -146,7 +151,7 @@ await account.functionCall({
     unfreeze: sig.unfreeze,
     valid_until: sig.valid_until,
   },
-  attachedDeposit: '50000000000000000000000', // 0.05 NEAR storage deposit
+  attachedDeposit: storageDepositYocto, // the contract's own figure for this policy
 });
 
 // 4. Tell the coordinator to drop its no-policy cache
@@ -170,6 +175,10 @@ Useful for showing the user how close they are to their limits.
 
 Same flow as setting — `store_wallet_policy` overwrites the existing entry, as long as the call comes from the original `owner` (the first account that set the policy).
 
+Under `approval.locked` the change waits for the approvers: `policy.sign` answers `pending_approval`, and once they have voted the signature is on `requests.get(request_id)`. File it within a day of the approval's end: the signature carries `valid_until`, and the contract refuses it after (`this policy signature expired at T`). A lock that names the account storing the policy among its approvers is refused; only that exact account is checked, so name approvers whose keys the controller's key does not reach.
+
+`delete_wallet_policy` is refused under a lock. It refunds the deposit held and keeps the policy's version record, charged with the first write and never refunded, so a policy stored again under the key continues the versions (view `get_wallet_policy_version`).
+
 ## Freezing a wallet (emergency stop)
 
 `freeze_wallet` is a direct on-chain call by the controller. **No API key needed** — even if the API key is compromised, the controller can freeze the wallet by signing a NEAR transaction:
@@ -185,14 +194,16 @@ await account.functionCall({
 
 On the next operation, the keystore reads fresh policy from chain, sees `frozen: true`, and rejects. A freeze also moves the policy's version on, so a policy write signed before it is refused on chain (`policy version is N`): sign it again. Unfreezing is the inverse (`unfreeze_wallet`), except while the policy is locked (`approval.locked`): then the contract refuses it, and the freeze is lifted by a policy write signed with `unfreeze` — `sign-policy` with `"unfreeze": true`, which the approvers vote on with the rest of the change, and `store_wallet_policy` with the `unfreeze` the answer carries. The lock stays. A lock guards against the controller's own key, so that key does not lift a freeze under it.
 
+```ts
+const held = await client.policy.sign(encrypted.encrypted_base64, 'controller.near', { unfreeze: true });
+```
+
 ### A freeze in the policy
 
 The policy carries a freeze of its own: `frozen: true` in `client.policy.encrypt({ … })`.
 While it holds the wallet starts no operation, whatever the contract's flag says. It changes only
 by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both
-wait for the approvers' quorum. The controller is not one of a lock's approvers: the keystore
-refuses a lock that names the account storing it, when the lock is
-stored; a lock already on chain keeps the approvers it was stored with until its next write. `policy.get()` answers `frozen` (either freeze),
+wait for the approvers' quorum. `policy.get()` answers `frozen` (either freeze),
 `policy_frozen` (the policy's own) and `contract_frozen` (the contract's); send
 `policy_frozen` back as `frozen` when you rewrite a policy and mean to keep it. The answer
 is the API's copy: before a rewrite that must keep a freeze, take `encrypted_data` from your

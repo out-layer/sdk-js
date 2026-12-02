@@ -74,6 +74,8 @@ if (response.status === 'approved') {
 
 When the approval count reaches `required`, the original action auto-executes. The next `getRequest(approval.request_id)` call returns the actual result.
 
+Two kinds of approval execute nothing by themselves. A `policy_update` (a change to a locked policy) puts the signature on `requests.get(request_id)`, and the owner sends `store_wallet_policy` with it before its `valid_until`, at most one day after the approval's end. A `wallet_contract` approval starts nothing: the agent asks again under the same id.
+
 ## Rejecting
 
 Same pattern, over `approvalVoteText('reject', detail)`, with an optional `reason`:
@@ -125,14 +127,14 @@ await client.approvals.approve(approvalId, {
 
 | Who | Approve operations | Change the policy | Freeze the wallet |
 |---|---|---|---|
-| The policy's owner — the NEAR account that stored it | only if also listed as an approver | yes; under `approval.locked`, only with the approvers' quorum | yes |
+| The policy's owner — the NEAR account that stored it | only if also listed as an approver, and never under `approval.locked` | yes; under `approval.locked`, only with the approvers' quorum | yes |
 | An approver — any account in `approval.approvers` | yes | votes on a change to a locked policy | no |
 
 All approvers are equal. An approver entry may carry a `role` (`admin`, `signer`); it is a label stored with the policy and nothing reads it — a `signer` votes on a change to a locked policy exactly as an `admin` does. To keep someone out of policy changes, do not list them as an approver of a locked policy.
 
 ## Expiration
 
-Pending approvals expire after a default window (currently 24h, surface in `expires_at`). After expiry, the action transitions to `failed` and approvers can no longer sign for it. The agent must re-submit.
+Pending approvals expire after 24 hours (`expires_at`). After expiry, the action transitions to `failed` and approvers can no longer sign for it. The agent must re-submit.
 
 ## Common patterns
 

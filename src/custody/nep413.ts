@@ -9,8 +9,9 @@
  * vector.
  */
 
-import { sha256 } from '@noble/hashes/sha256';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { borshString, concat, le } from './bytes.js';
+import { ed25519Verifies } from './ed25519.js';
 import { CustodyError } from './errors.js';
 
 /** The NEP-413 tag: 2^31 + 413. */
@@ -40,22 +41,13 @@ export function nep413Hash(request: Nep413Request): Uint8Array {
 
 /**
  * Whether `signature` (64 bytes) is the NEP-413 signature of `request` by
- * the Ed25519 key `publicKey` (32 bytes).
+ * the Ed25519 key `publicKey` (32 bytes). Strict: a non-canonical signature
+ * and a key of small order are refused.
  */
 export async function verifyNep413(
   publicKey: Uint8Array,
   signature: Uint8Array,
   request: Nep413Request,
 ): Promise<boolean> {
-  if (publicKey.length !== 32 || signature.length !== 64) return false;
-  const subtle = globalThis.crypto.subtle;
-  const key = await subtle.importKey('raw', publicKey as BufferSource, 'Ed25519', false, [
-    'verify',
-  ]);
-  return subtle.verify(
-    'Ed25519',
-    key,
-    signature as BufferSource,
-    nep413Hash(request) as BufferSource,
-  );
+  return ed25519Verifies(publicKey, nep413Hash(request), signature);
 }

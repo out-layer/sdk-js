@@ -1,10 +1,10 @@
 /**
  * Reads of the NEAR chain through an RPC the agent chose (never the API): the
  * keystore DAO's approval, an access key of the owner, and a wallet contract's
- * pair of keys. All at the final block.
+ * pair of key hashes. All at the final block.
  */
 
-import { base64Encode, utf8 } from './bytes.js';
+import { base58Bytes, base64Encode, toHex, utf8 } from './bytes.js';
 import { CustodyError } from './errors.js';
 
 /** Where the chain is read from. */
@@ -100,10 +100,39 @@ export async function isFullAccessKey(
   return key?.permission === 'FullAccess';
 }
 
+/** The code hash an account with no contract shows in `code_hash`. */
+const NO_CODE_HASH = '11111111111111111111111111111111';
+
 /**
- * The pair a wallet contract answers (`w_public_key`: the agent's key and the
- * TEE's, 128 characters of hex), or `null` when the account runs no wallet
- * contract.
+ * The build an account runs, as a code hash in lowercase hex: its own code,
+ * or the global contract it uses. `null` for an account with no contract or
+ * no account at all.
+ */
+export async function accountBuild(reader: ChainReader, account: string): Promise<string | null> {
+  const view = await query(
+    reader,
+    { request_type: 'view_account', account_id: account },
+    `the account ${account}`,
+  );
+  if (view === null) return null;
+  const code = typeof view.code_hash === 'string' ? view.code_hash : undefined;
+  const global =
+    typeof view.global_contract_hash === 'string' ? view.global_contract_hash : undefined;
+  const stated = code === undefined || code === NO_CODE_HASH ? global : code;
+  if (stated === undefined) return null;
+  const bytes = base58Bytes(stated);
+  if (bytes === null || bytes.length !== 32) {
+    throw new CustodyError(
+      `the account ${account}: the NEAR RPC answered a code hash that is not one`,
+    );
+  }
+  return toHex(bytes);
+}
+
+/**
+ * The pair a wallet contract answers (`w_public_key`: the hash of the agent's
+ * key and the hash of the TEE's, 128 characters of hex), or `null` when the
+ * account runs no wallet contract.
  */
 export async function walletContractPair(
   reader: ChainReader,

@@ -4,6 +4,99 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Agent On-chain custody runs on the `wallet-two-key-ml-dsa-65`
+  wallet contract. Both keys of a wallet contract are ML-DSA-65 (FIPS 204),
+  the contract holds the hash of each public key
+  (`SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ key)`), and a signature travels
+  with its key. A wallet contract of the Ed25519 two-key standard is not
+  served: set the agent up again.
+  - `putWalletContract` on a wallet that has a wallet contract takes only the
+    account on record; any other account throws `CustodyError` with
+    `conflict`. The wallet moves to another account only by a setup its owner
+    finishes with their own signature of the hand-over.
+  - `AgentKey.fromSeed(seed)` is synchronous and makes an ML-DSA-65 key.
+    `publicKey` is 1952 bytes in base64; `keyHash` is its hash in hex, the
+    first half of the contract's pair. `signHalf(msg)` returns a `Half`
+    (`{ public_key, signature }`, base64) and `signRequest(…)` returns the
+    headers; both are synchronous and hedged, so two signatures of the same
+    bytes differ.
+  - The agent's key comes from the owner's NEP-413 signature over a message
+    with the nonce `outlayer/agent-key/v2/nonce`, under the domain
+    `outlayer/agent-key/v2` (`agentKeyRequest`, `agentKeySeed`).
+  - An HTTPS request to the operation routes is signed under
+    `OUTLAYER_AGENT_REQUEST/V2`; `x-agent-signature` is base64 (4412
+    characters).
+  - `WalletContractOptions` takes `teeKeyHash` in place of `teePublicKey`.
+    `OperationState.tee_half` is a `Half`; `verifyTeeHalf(msg, half,
+    teeKeyHash)` is synchronous and holds the half's public key to the hash.
+    `relay` sends `agent_half` as a `Half`.
+  - The keystore's statement is `OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2`:
+    `teeKeyStatement(dao, scope, walletId, root, teeKeyHash)` with the lines
+    `standard:`, `root:` and `tee_hash:`. `verifyTeeKey` returns the hash of
+    the TEE's key and refuses another standard and a root outside `KEY_ROOTS`.
+    `TeeKeyAnswer` carries `tee_key_hash`, `standard` and `root`.
+  - A setup's one-time key is an X-Wing key: `SetupKey.generate()` is
+    synchronous, `publicKey` is 1216 bytes in base64 and `hash` its SHA3-256.
+    The setup link is `#to=<hash>&setup=<token>`; `openSetup` refuses an
+    answer whose token is not 32 bytes of lowercase hex. The sealed agent key is
+    format `0x04`, 1233 bytes (`AGENT_KEY_SEALED_FORMAT`,
+    `AGENT_KEY_SEALED_LEN`).
+  - `collectSetup` requires `walletId` (the agent's wallet id, as
+    `register()` returned it) and refuses a setup the API names for another
+    wallet. It returns `teeKeyHash` in place of `teePublicKey`, with
+    `sealedKeyDropped`, and refuses a setup whose sealed key was dropped. It
+    drops nothing by itself: see `store` and `dropSealedKey` below.
+  - `collectSetup` refuses an account that does not run one of
+    `walletContractBuilds` on chain (its own code or the global contract it
+    uses): a named account may run any contract that answers `w_public_key`
+    with the pair.
+  - `encodeRequestMessage` and `requestHash` take a call's `args` in standard
+    base64 with padding only, as the wallet contract does, and throw on any
+    other spelling.
+  - `messageIsFor(msg, op, account, network, nowMs?)` takes the network and
+    also refuses a request for another chain, one dated after the agent's
+    clock or past `REQUEST_TIMEOUT_SECS`, and a move on NEAR Intents with any
+    gas but the enclave's (30 Tgas for `mt_transfer`, 80 Tgas for
+    `ft_withdraw`). `WalletContract.relay` refuses the same.
+  - `verifyNep413`, `verifyTeeKey` and `verifyPolicyStatement` verify Ed25519
+    strictly: a non-canonical signature and a key or `R` of small order are
+    refused.
+  - `WalletContract` refuses an operation id that is not 1 to 64 characters
+    of letters, digits, `_` and `-`, and a `teeKeyHash` equal to the agent's
+    own key hash; `stateBytes` and `deterministicAccount` refuse two equal
+    hashes; `teeKeyStatement` throws on a field with a line break and on a
+    wallet id with `:`.
+  - `AgentKey` and `SetupKey` hold their secrets in private fields and
+    serialize to their public parts.
+  - `deterministicAccount`, `stateBytes` and `stateInitBytes` take the two key
+    hashes; `WALLET_CONTRACT_CODE_HASH_HEX` is the build of the new standard.
+  - `client.putWalletContract(accountId, agentPublicKey)` takes the agent's
+    public key. `WalletContractKeyResponse` carries `tee_key_hash`,
+    `standard` and `root`; `WalletContractResponse` carries `agent_key_hash`.
+- **Breaking:** Node 20.19 or later. The CommonJS build carries the
+  ES-module-only `@noble` libraries inside it. `@noble/curves` 2.4.0 is a
+  dependency, pinned exactly like `@noble/hashes` and `@noble/post-quantum`.
+
+### Added
+
+- `collectSetup` option `store`: called with what was collected once
+  everything is verified; the API is told to drop the sealed key after it
+  returns (`POST /wallet/v1/contract/setup/collected`) and the one-time key is
+  destroyed. A drop that fails after `store` returned still returns the key,
+  with `sealedKeyDropped: false` and `dropError`. Types `CollectedSetup`,
+  `StoredSetup`.
+- `dropSealedKey(options, key?)`: tells the API to drop the sealed key, for an
+  agent that stores its seed itself or retries a failed drop.
+  `SetupKey.destroy()` wipes the one-time secret.
+- `keyHash`, `WALLET_STANDARD`, `KEY_ROOTS`, `PUBLIC_KEY_LEN`,
+  `SIGNATURE_LEN`, type `Half`.
+- `sealAgentKey`, `openAgentKey`, `recipientKeyHash`, `RECIPIENT_KEY_LEN`: the
+  seal of an agent's key, as an owner's page makes it. `openAgentKey` answers
+  `null` for a seal that does not open and throws the runtime's own error
+  when it cannot decrypt at all.
+
 ## [0.1.0-alpha.5] — 2026-12-01
 
 ### Changed

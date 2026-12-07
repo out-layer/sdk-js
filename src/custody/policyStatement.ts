@@ -13,8 +13,9 @@
  * one), never taken from the answer.
  */
 
-import { sha256 } from '@noble/hashes/sha256';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { base58Bytes, base64Decode, base64Encode, fromHex, toHex, utf8 } from './bytes.js';
+import { ed25519Verifies } from './ed25519.js';
 import { CustodyError } from './errors.js';
 import { isKeystoreApproved } from './teeKey.js';
 
@@ -135,10 +136,6 @@ export async function verifyPolicyStatement(
     throw new CustodyError('the statement names no vote hash: 32 bytes in lowercase hex');
   }
 
-  const subtle = globalThis.crypto.subtle;
-  const key = await subtle.importKey('raw', keystoreKey as BufferSource, 'Ed25519', false, [
-    'verify',
-  ]);
   const statement = policyStatement(
     expected.keystoreDaoId,
     expected.walletPubkey,
@@ -146,13 +143,7 @@ export async function verifyPolicyStatement(
     toHex(sha256(utf8(policy_json))),
     vote,
   );
-  const signed = await subtle.verify(
-    'Ed25519',
-    key,
-    fromHex(policy_statement_signature, 64) as BufferSource,
-    utf8(statement) as BufferSource,
-  );
-  if (!signed) {
+  if (!ed25519Verifies(keystoreKey, utf8(statement), fromHex(policy_statement_signature, 64))) {
     throw new CustodyError(
       `the keystore's signature does not state this plaintext for this ciphertext, the wallet ${expected.walletPubkey} and the vote hash ${vote} under ${expected.keystoreDaoId}`,
     );

@@ -16,24 +16,27 @@ import {
   verifyTeeKey,
 } from '../src/custody.js';
 import { base64Decode, base64Encode } from '../src/custody/bytes.js';
+import type { Half } from '../src/custody/keys.js';
 import messages from './fixtures/custody/messages.json';
 import recordedAnswer from './fixtures/custody/oneclick_status_swap.json';
 import POLICY from './fixtures/custody/policy_statement_vector.json';
-import STATEMENT from './fixtures/custody/tee_key_statement_vector.json';
-import { daoAnswers } from './teeKeyHelpers.js';
+import STATEMENT from './fixtures/custody/statement.json';
+import { KEYSTORE_PUBLIC_KEY, daoAnswers, halfOver, statedTeeKey } from './teeKeyHelpers.js';
 
-// `tee_key_statement_vector.json` is the keystore's own vector
-// (`keystore-worker/src/fixtures`), copied byte for byte.
-// `policy_statement_vector.json` likewise.
+// `statement.json` is custody-core's vector (`shared-tee-helpers/custody-core/vectors`),
+// copied byte for byte; `policy_statement_vector.json` is the keystore's own
+// (`keystore-worker/src/fixtures`), likewise.
 // `oneclick_status_swap.json` is 1Click's answer to `GET /v0/status` for a
 // fresh mainnet quote, recorded as it came.
 
 describe("the keystore's statement of the TEE's key", () => {
-  const OWNER = 'alice.testnet';
+  const OWNER = 'alice.near';
   const answer = {
-    tee_public_key: STATEMENT.tee,
+    tee_key_hash: STATEMENT.tee_hash,
+    standard: STATEMENT.standard,
+    root: STATEMENT.root,
     scope: STATEMENT.scope,
-    keystore_public_key: STATEMENT.public_key,
+    keystore_public_key: KEYSTORE_PUBLIC_KEY,
     tee_key_signature: STATEMENT.signature,
   };
 
@@ -49,44 +52,122 @@ describe("the keystore's statement of the TEE's key", () => {
   }
   const expected = (fetch: typeof globalThis.fetch) => ({
     owner: OWNER,
-    walletId: STATEMENT.wallet,
+    walletId: STATEMENT.wallet_id,
     keystoreDaoId: STATEMENT.dao,
     rpcUrl: 'https://rpc.test',
     fetch,
   });
 
+  it('makes no statement of a field that could add a line, or of a wallet id with a colon', () => {
+    const fields = [
+      STATEMENT.dao,
+      STATEMENT.scope,
+      STATEMENT.wallet_id,
+      STATEMENT.root,
+      STATEMENT.tee_hash,
+    ] as const;
+    const withField = (at: number, value: string) =>
+      teeKeyStatement(
+        ...(fields.map((field, i) => (i === at ? value : field)) as [
+          string,
+          string,
+          string,
+          string,
+          string,
+        ]),
+      );
+    expect(withField(0, STATEMENT.dao)).toBe(STATEMENT.text);
+    for (let at = 0; at < fields.length; at++) {
+      for (const breakIn of ['\n', '\r']) {
+        expect(() => withField(at, `${fields[at]}${breakIn}wallet:another`), `${at}`).toThrow(
+          /holds a line break/,
+        );
+      }
+    }
+    expect(() => withField(2, 'wallet:another')).toThrow(/the wallet id holds `:`/);
+  });
+
+  it('makes no statement of a field that could add a line, or of a wallet id with a colon', () => {
+    const fields = [
+      STATEMENT.dao,
+      STATEMENT.scope,
+      STATEMENT.wallet_id,
+      STATEMENT.root,
+      STATEMENT.tee_hash,
+    ];
+    const withField = (at: number, value: string) => {
+      const [dao, scope, wallet, root, hash] = fields.map((field, i) => (i === at ? value : field));
+      return teeKeyStatement(dao, scope, wallet, root, hash);
+    };
+    expect(withField(0, STATEMENT.dao)).toBe(STATEMENT.text);
+    for (let at = 0; at < fields.length; at++) {
+      for (const breakIn of ['\n', '\r']) {
+        expect(() => withField(at, `${fields[at]}${breakIn}wallet:another`), `${at}`).toThrow(
+          /holds a line break/,
+        );
+      }
+    }
+    expect(() => withField(2, 'wallet:another')).toThrow(/the wallet id holds `:`/);
+  });
+
   it("is the keystore's text", () => {
-    expect(teeKeyStatement(STATEMENT.dao, STATEMENT.scope, STATEMENT.wallet, STATEMENT.tee)).toBe(
-      STATEMENT.statement,
-    );
+    expect(
+      teeKeyStatement(
+        STATEMENT.dao,
+        STATEMENT.scope,
+        STATEMENT.wallet_id,
+        STATEMENT.root,
+        STATEMENT.tee_hash,
+      ),
+    ).toBe(STATEMENT.text);
+    expect(STATEMENT.text.split('\n')).toEqual([
+      'OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2',
+      `dao:${STATEMENT.dao}`,
+      `scope:${STATEMENT.scope}`,
+      `wallet:${STATEMENT.wallet_id}`,
+      'standard:wallet-two-key-ml-dsa-65',
+      'root:ckd-bls12-381:0',
+      `tee_hash:${STATEMENT.tee_hash}`,
+    ]);
+  });
+
+  it('is signed by the key the test keystore states with', async () => {
+    // the helper's keystore is the vector's: a statement it signs is the vector's signature
+    const stated = await statedTeeKey(STATEMENT.tee_hash, OWNER, STATEMENT.wallet_id);
+    expect(stated).toEqual(answer);
   });
 
   it('gives the key once the signature holds and the DAO approves the keystore', async () => {
     const { asked, fetch } = rpc(true);
-    expect(await verifyTeeKey(answer, expected(fetch))).toBe(STATEMENT.tee);
+    expect(await verifyTeeKey(answer, expected(fetch))).toBe(STATEMENT.tee_hash);
     expect(asked).toEqual([
       {
         request_type: 'call_function',
         finality: 'final',
         account_id: STATEMENT.dao,
         method_name: 'is_keystore_approved',
-        args_base64: btoa(JSON.stringify({ public_key: STATEMENT.public_key })),
+        args_base64: btoa(JSON.stringify({ public_key: KEYSTORE_PUBLIC_KEY })),
       },
     ]);
   });
 
   it('refuses a statement that is not of this DAO, owner, wallet and key', async () => {
     const refusals: [string, Record<string, unknown>, Partial<ReturnType<typeof expected>>][] = [
-      ['another TEE key', { tee_public_key: 'ab'.repeat(32) }, {}],
-      ['an uppercase TEE key', { tee_public_key: STATEMENT.tee.toUpperCase() }, {}],
-      ['another generation', { scope: 'owner:alice.testnet:2' }, {}],
-      ['a generation 0', { scope: 'owner:alice.testnet:0' }, {}],
-      ['a generation with a leading zero', { scope: 'owner:alice.testnet:01' }, {}],
-      ['a scope of no generation', { scope: 'owner:alice.testnet' }, {}],
-      ['a vault scope', { scope: 'vault.alice.testnet' }, {}],
-      ['another owner', {}, { owner: 'bob.testnet' }],
+      ['another TEE key', { tee_key_hash: 'ab'.repeat(32) }, {}],
+      ['an uppercase TEE key hash', { tee_key_hash: STATEMENT.tee_hash.toUpperCase() }, {}],
+      ['no TEE key hash', { tee_key_hash: undefined }, {}],
+      ['another standard', { standard: 'wallet-two-key' }, {}],
+      ['no standard', { standard: undefined }, {}],
+      ['a root that is not accepted', { root: 'ckd-bls12-381:1' }, {}],
+      ['no root', { root: undefined }, {}],
+      ['another generation', { scope: 'owner:alice.near:2' }, {}],
+      ['a generation 0', { scope: 'owner:alice.near:0' }, {}],
+      ['a generation with a leading zero', { scope: 'owner:alice.near:01' }, {}],
+      ['a scope of no generation', { scope: 'owner:alice.near' }, {}],
+      ['a vault scope', { scope: 'vault.alice.near' }, {}],
+      ['another owner', {}, { owner: 'bob.near' }],
       ['another wallet', {}, { walletId: '00000000-0000-0000-0000-000000000000' }],
-      ['another DAO', {}, { keystoreDaoId: 'dao.outlayer.near' }],
+      ['another DAO', {}, { keystoreDaoId: 'dao.outlayer.testnet' }],
       ['another keystore key', { keystore_public_key: `ed25519:${'1'.repeat(32)}` }, {}],
       ['a key not in base58', { keystore_public_key: 'ed25519:0OIl' }, {}],
       ['a key of another scheme', { keystore_public_key: 'secp256k1:abc' }, {}],
@@ -106,7 +187,7 @@ describe("the keystore's statement of the TEE's key", () => {
   it('refuses a keystore the DAO does not approve, and a DAO it cannot read', async () => {
     for (const approved of [false, 'true', null]) {
       await expect(verifyTeeKey(answer, expected(rpc(approved).fetch))).rejects.toThrow(
-        /is not a keystore dao.outlayer.testnet approved/,
+        /is not a keystore dao.outlayer.near approved/,
       );
     }
     const failing = (async () =>
@@ -145,6 +226,35 @@ describe("the keystore's statement over a policy", () => {
     keystoreDaoId: POLICY.dao,
     rpcUrl: 'https://rpc.test',
     fetch,
+  });
+
+  it('makes no statement of a field that could add a line, or of a wallet id with a colon', () => {
+    const fields = [
+      STATEMENT.dao,
+      STATEMENT.scope,
+      STATEMENT.wallet_id,
+      STATEMENT.root,
+      STATEMENT.tee_hash,
+    ] as const;
+    const withField = (at: number, value: string) =>
+      teeKeyStatement(
+        ...(fields.map((field, i) => (i === at ? value : field)) as [
+          string,
+          string,
+          string,
+          string,
+          string,
+        ]),
+      );
+    expect(withField(0, STATEMENT.dao)).toBe(STATEMENT.text);
+    for (let at = 0; at < fields.length; at++) {
+      for (const breakIn of ['\n', '\r']) {
+        expect(() => withField(at, `${fields[at]}${breakIn}wallet:another`), `${at}`).toThrow(
+          /holds a line break/,
+        );
+      }
+    }
+    expect(() => withField(2, 'wallet:another')).toThrow(/the wallet id holds `:`/);
   });
 
   it("is the keystore's text", () => {
@@ -267,7 +377,8 @@ function toDeposit(token: string, amount: string, address = DEPOSIT): RequestMes
     chain_id: 'mainnet',
     signer_id: WALLET,
     nonce: 7,
-    created_at_ns: '1800000000123456789',
+    // dated a minute before the run, as the enclave dates a request
+    created_at_ns: String(BigInt(Date.now() - 60_000) * 1_000_000n),
     promise: {
       receiver_id: 'intents.near',
       action: {
@@ -602,23 +713,9 @@ describe("a withdrawal's route to another chain", () => {
 });
 
 describe('the client and the route', () => {
-  const teePublicKey = messages.public_key.slice(64);
-
-  async function teeHalf(msg: RequestMessage): Promise<string> {
-    const pkcs8 = fromHex(`302e020100300506032b657004220420${messages.tee_seed}`, 48);
-    const tee = await globalThis.crypto.subtle.importKey(
-      'pkcs8',
-      pkcs8 as BufferSource,
-      'Ed25519',
-      false,
-      ['sign'],
-    );
-    const signed = new Uint8Array([
-      ...new TextEncoder().encode('NEAR_WALLET_TWO_KEY/V1/TEE'),
-      ...requestHash(msg),
-    ]);
-    return toHex(new Uint8Array(await globalThis.crypto.subtle.sign('Ed25519', tee, signed)));
-  }
+  const teeKeyHash = messages.public_key.slice(64);
+  const teeHalf = (msg: RequestMessage): Half =>
+    halfOver('tee', messages.tee_seed, requestHash(msg));
 
   async function stand(
     status: unknown,
@@ -630,7 +727,7 @@ describe('the client and the route', () => {
       status: 'awaiting_signature',
       request_hash: 'h',
       message: msg,
-      tee_half: await teeHalf(msg),
+      tee_half: teeHalf(msg),
     };
     const sent: string[] = [];
     const route = oneClick(status);
@@ -641,8 +738,8 @@ describe('the client and the route', () => {
     }) as unknown as typeof globalThis.fetch;
     const client = new WalletContract({
       account: WALLET,
-      key: await AgentKey.fromSeed(fromHex(messages.agent_seed, 32)),
-      teePublicKey,
+      key: AgentKey.fromSeed(fromHex(messages.agent_seed, 32)),
+      teeKeyHash,
       oneClickUrl: 'https://1click.test',
       ...(maxSlippageBps === undefined ? {} : { maxSlippageBps }),
       fetch,

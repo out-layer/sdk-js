@@ -3,9 +3,10 @@
  * contract on NEAR.
  *
  * The wallet contract executes a request only under two signatures: the
- * agent's and one from OutLayer's enclave. The agent holds its own Ed25519 key
- * and uses it for two things, in two byte formats that cannot stand in for
- * each other:
+ * agent's and one from OutLayer's enclave, both ML-DSA-65 (FIPS 204), a
+ * post-quantum signature. The contract holds the hash of each public key, and
+ * each signature travels with its key. The agent holds its own key and uses
+ * it for two things, in two byte formats that cannot stand in for each other:
  *
  * - every HTTPS request to the operation routes is signed with it (there is no
  *   API key on those routes);
@@ -35,6 +36,7 @@ export {
 export { MAX_SLIPPAGE_BPS, ONE_CLICK_URL, blockchainId, checkRoute } from './custody/route.js';
 export type { RouteOptions } from './custody/route.js';
 export {
+  KEY_ROOTS,
   KEYSTORE_DAO_IDS,
   NEAR_RPC_URLS,
   TEE_KEY_STATEMENT_TAG,
@@ -59,13 +61,25 @@ export type {
 } from './custody/message.js';
 export {
   AgentKey,
+  PUBLIC_KEY_LEN,
+  SIGNATURE_LEN,
+  WALLET_STANDARD,
   agentKeyRequest,
   agentKeySeed,
   agentRequestBytes,
+  keyHash,
   verifyTeeHalf,
 } from './custody/keys.js';
-export type { SignedRequestHeaders } from './custody/keys.js';
-export { AGENT_KEY_SEALED_FORMAT, SetupKey, collectSetup, openSetup } from './custody/setup.js';
+export type { Half, SignedRequestHeaders } from './custody/keys.js';
+export {
+  AGENT_KEY_SEALED_FORMAT,
+  AGENT_KEY_SEALED_LEN,
+  RECIPIENT_KEY_LEN,
+  openAgentKey,
+  recipientKeyHash,
+  sealAgentKey,
+} from './custody/agentSeal.js';
+export { SetupKey, collectSetup, dropSealedKey, openSetup } from './custody/setup.js';
 export { NEP413_TAG, nep413Hash, verifyNep413 } from './custody/nep413.js';
 export type { Nep413Request } from './custody/nep413.js';
 export {
@@ -74,6 +88,11 @@ export {
   stateBytes,
   stateInitBytes,
 } from './custody/deterministic.js';
-export type { OpenedSetup, OwnerSignature } from './custody/setup.js';
+export type {
+  CollectedSetup,
+  OpenedSetup,
+  OwnerSignature,
+  StoredSetup,
+} from './custody/setup.js';
 export { OPERATION_PATH, WalletContract } from './custody/client.js';
 export type { OperationState, WalletContractOptions } from './custody/client.js';

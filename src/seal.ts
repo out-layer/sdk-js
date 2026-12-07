@@ -27,8 +27,6 @@ const subtle = () => globalThis.crypto.subtle;
 /** The first byte of a sealed message. */
 export const SEALED_FORMAT = 0x02;
 const KEY_LEN = 32;
-/** The AES-GCM tag at the end of a sealed message. */
-const TAG_LEN = 16;
 const KDF_INFO = utf8('outlayer:encryption-keys:v1:seal:kdf');
 
 function fromHex(hex: string): Uint8Array {
@@ -75,16 +73,12 @@ export async function getEncryptionPubkey(baseUrl: string, key: EncryptionKeyOf)
  * recipient alone and the nonce is fixed, so a pair is used for ONE message:
  * {@link sealTo} makes a fresh one each time and is what callers use. Not
  * exported from the package; here for the test that pins the format.
- * `format` is the first byte: {@link SEALED_FORMAT} for a component's input,
- * another for another kind of message (the agent key of a wallet contract
- * setup), so that one kind is never opened as the other.
  */
 export async function sealWith(
   ephemeral: CryptoKeyPair,
   recipientPublicKeyHex: string,
   plaintext: Uint8Array,
   aad: Uint8Array = new Uint8Array(),
-  format: number = SEALED_FORMAT,
 ): Promise<Uint8Array> {
   const recipientRaw = fromHex(recipientPublicKeyHex);
   if (recipientRaw.length !== KEY_LEN) throw new Error('the recipient key is not 32 bytes');
@@ -120,71 +114,7 @@ export async function sealWith(
     key,
     plaintext as BufferSource,
   );
-  return concat(Uint8Array.of(format), ephemeralPublic, new Uint8Array(sealed));
-}
-
-/** What {@link openWith} throws when a sealed message does not open. */
-export class SealOpenError extends Error {
-  constructor() {
-    super('the sealed message does not open under this key and aad');
-    this.name = 'SealOpenError';
-  }
-}
-
-/**
- * Opens what {@link sealWith} made for the key pair `recipient`, bound to the
- * same `aad` and the same first byte `format`. Throws {@link SealOpenError}
- * when the message was sealed to another key, under another `aad`, or was
- * changed. Not exported from the package; a component opens its input inside
- * a run.
- */
-export async function openWith(
-  recipient: CryptoKeyPair,
-  sealed: Uint8Array,
-  aad: Uint8Array = new Uint8Array(),
-  format: number = SEALED_FORMAT,
-): Promise<Uint8Array> {
-  if (sealed[0] !== format || sealed.length < 1 + KEY_LEN + TAG_LEN) {
-    throw new Error('not a sealed message');
-  }
-  const ephemeralPublic = sealed.slice(1, 1 + KEY_LEN);
-  const ephemeral = await subtle().importKey(
-    'raw',
-    ephemeralPublic as BufferSource,
-    { name: 'X25519' },
-    false,
-    [],
-  );
-  const recipientRaw = new Uint8Array(await subtle().exportKey('raw', recipient.publicKey));
-  const shared = await subtle().deriveBits(
-    { name: 'X25519', public: ephemeral },
-    recipient.privateKey,
-    256,
-  );
-  const hkdf = await subtle().importKey('raw', shared, 'HKDF', false, ['deriveKey']);
-  const key = await subtle().deriveKey(
-    {
-      name: 'HKDF',
-      hash: 'SHA-256',
-      salt: new Uint8Array(0),
-      info: concat(KDF_INFO, ephemeralPublic, recipientRaw) as BufferSource,
-    },
-    hkdf,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt'],
-  );
-  let plaintext: ArrayBuffer;
-  try {
-    plaintext = await subtle().decrypt(
-      { name: 'AES-GCM', iv: new Uint8Array(12), additionalData: aad as BufferSource },
-      key,
-      sealed.slice(1 + KEY_LEN) as BufferSource,
-    );
-  } catch {
-    throw new SealOpenError();
-  }
-  return new Uint8Array(plaintext);
+  return concat(Uint8Array.of(SEALED_FORMAT), ephemeralPublic, new Uint8Array(sealed));
 }
 
 /**

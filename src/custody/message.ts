@@ -4,8 +4,8 @@
  * and nothing else.
  */
 
-import { sha3_256 } from '@noble/hashes/sha3';
-import { base64Decode, borshBytes, borshString, concat, equalBytes, le, utf8 } from './bytes.js';
+import { sha3_256 } from '@noble/hashes/sha3.js';
+import { base64Strict, borshBytes, borshString, concat, equalBytes, le, utf8 } from './bytes.js';
 import { CustodyError } from './errors.js';
 
 const REQUEST_DOMAIN = utf8('NEAR_WALLET_CONTRACT/V1');
@@ -13,8 +13,14 @@ const REQUEST_DOMAIN = utf8('NEAR_WALLET_CONTRACT/V1');
 /** How long the wallet contract accepts a request after `created_at`, in seconds. */
 export const REQUEST_TIMEOUT_SECS = 600;
 
+/** The gas the enclave gives `mt_transfer` on NEAR Intents: 30 Tgas. */
+const MT_TRANSFER_GAS = '30000000000000';
+/** The gas the enclave gives `ft_withdraw` on NEAR Intents: 80 Tgas. */
+const FT_WITHDRAW_GAS = '80000000000000';
+
 function unsigned(text: string, bits: 32 | 64 | 128, name: string): bigint {
-  if (!/^[0-9]+$/.test(text)) throw new CustodyError(`\`${name}\` is not a decimal number`);
+  if (!/^(0|[1-9][0-9]*)$/.test(text))
+    throw new CustodyError(`\`${name}\` is not a decimal number`);
   const value = BigInt(text);
   if (value >= 1n << BigInt(bits)) throw new CustodyError(`\`${name}\` is out of range`);
   return value;
@@ -71,7 +77,7 @@ export function encodeRequestMessage(msg: RequestMessage): Uint8Array {
       ? concat(
           Uint8Array.of(2),
           borshString(action.function_name),
-          borshBytes(base64Decode(action.args)),
+          borshBytes(base64Strict(action.args)),
           le(unsigned(action.deposit, 128, 'deposit'), 16),
           le(unsigned(action.gas, 64, 'gas'), 8),
           le(0n, 8), // gas_weight: no share of the unused gas
@@ -119,13 +125,18 @@ const DECIMAL_FIELDS = new Set(['amount', 'amount_in', 'min_out', 'gas', 'deposi
 
 /**
  * Throws unless every number of `op` is written the one way: decimal, no
- * sign, no leading zero. A number in another spelling (`05`, `+5`) is
- * prepared and counted by the API and then fails {@link messageIsFor}.
+ * sign, no leading zero. The API refuses a number in another spelling
+ * (`05`, `+5`); here it is refused before anything is sent.
  */
 export function checkDecimalFields(op: Operation): void {
   for (const [field, value] of Object.entries(op)) {
-    if (DECIMAL_FIELDS.has(field) && !/^(0|[1-9][0-9]*)$/.test(value)) {
-      throw new CustodyError(`\`${field}\` is a decimal number with no sign and no leading zero`);
+    if (
+      DECIMAL_FIELDS.has(field) &&
+      (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value))
+    ) {
+      throw new CustodyError(
+        `\`${field}\` is a decimal number in a string, with no sign and no leading zero`,
+      );
     }
   }
 }
@@ -133,7 +144,7 @@ export function checkDecimalFields(op: Operation): void {
 function sameJson(args: string, expected: Record<string, string>): boolean {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(base64Decode(args)));
+    parsed = JSON.parse(new TextDecoder().decode(base64Strict(args)));
   } catch {
     return false;
   }
@@ -151,10 +162,10 @@ function sameJson(args: string, expected: Record<string, string>): boolean {
  * that is not base64 is `false`; `expected` that is not base64 throws.
  */
 function sameBytes(args: string, expected: string): boolean {
-  const wanted = base64Decode(expected);
+  const wanted = base64Strict(expected);
   let got: Uint8Array;
   try {
-    got = base64Decode(args);
+    got = base64Strict(args);
   } catch {
     return false;
   }
@@ -165,10 +176,27 @@ function isCall(
   action: FunctionCallAction | TransferAction,
   name: string,
   deposit: string,
+  gas: string,
 ): action is FunctionCallAction {
   return (
-    action.action === 'function_call' && action.function_name === name && action.deposit === deposit
+    action.action === 'function_call' &&
+    action.function_name === name &&
+    action.deposit === deposit &&
+    action.gas === gas
   );
+}
+
+/**
+ * Whether a request dated `createdAtNs` is one the wallet contract takes at
+ * `nowMs`: not from the future (the contract refuses those, and the enclave
+ * dates a request a minute before its own clock) and inside
+ * {@link REQUEST_TIMEOUT_SECS}.
+ */
+function isFresh(createdAtNs: unknown, nowMs: number): boolean {
+  if (typeof createdAtNs !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(createdAtNs)) return false;
+  const created = BigInt(createdAtNs);
+  const now = BigInt(Math.floor(nowMs)) * 1_000_000n;
+  return created <= now && now < created + BigInt(REQUEST_TIMEOUT_SECS) * 1_000_000_000n;
 }
 
 /**
@@ -180,7 +208,7 @@ export function depositAddressOf(msg: RequestMessage): string | null {
   const { action } = msg.promise;
   if (action.action !== 'function_call') return null;
   try {
-    const address = JSON.parse(new TextDecoder().decode(base64Decode(action.args))).receiver_id;
+    const address = JSON.parse(new TextDecoder().decode(base64Strict(action.args))).receiver_id;
     return typeof address === 'string' ? address : null;
   } catch {
     return null;
@@ -188,8 +216,12 @@ export function depositAddressOf(msg: RequestMessage): string | null {
 }
 
 /**
- * Whether `msg` is the request for `op` from the wallet contract `account`,
- * and nothing else. The agent signs its half only when this holds.
+ * Whether `msg` is the request for `op` from the wallet contract `account`
+ * on `network`, made now, and nothing else. The agent signs its half only
+ * when this holds: a request for another chain, one dated in the future or
+ * past the contract's timeout, and a move on NEAR Intents with any gas but
+ * the enclave's own are refused. `nowMs` is the agent's clock, `Date.now()`
+ * by default.
  *
  * For a swap and a withdrawal to another chain the input goes to a 1Click
  * deposit address the API asked 1Click for: here the token and the amount are
@@ -197,7 +229,14 @@ export function depositAddressOf(msg: RequestMessage): string | null {
  * input is 1Click's quote for it, which `checkRoute` reads from 1Click itself
  * before the agent signs (`WalletContract.relay` runs both).
  */
-export function messageIsFor(msg: RequestMessage, op: Operation, account: string): boolean {
+export function messageIsFor(
+  msg: RequestMessage,
+  op: Operation,
+  account: string,
+  network: 'mainnet' | 'testnet',
+  nowMs: number = Date.now(),
+): boolean {
+  if (msg.chain_id !== network || !isFresh(msg.created_at_ns, nowMs)) return false;
   if (msg.signer_id !== account || msg.promise.receiver_id === account) return false;
   const { receiver_id, action } = msg.promise;
   switch (op.kind) {
@@ -206,14 +245,13 @@ export function messageIsFor(msg: RequestMessage, op: Operation, account: string
     case 'call':
       return (
         receiver_id === op.to &&
-        isCall(action, op.method, op.deposit) &&
-        action.gas === op.gas &&
+        isCall(action, op.method, op.deposit, op.gas) &&
         sameBytes(action.args, op.args_base64)
       );
     case 'withdraw':
       return (
         receiver_id === INTENTS_CONTRACT &&
-        isCall(action, 'ft_withdraw', '1') &&
+        isCall(action, 'ft_withdraw', '1', FT_WITHDRAW_GAS) &&
         op.token.startsWith('nep141:') &&
         sameJson(action.args, {
           token: op.token.slice('nep141:'.length),
@@ -224,12 +262,17 @@ export function messageIsFor(msg: RequestMessage, op: Operation, account: string
     case 'intents_transfer':
       return (
         receiver_id === INTENTS_CONTRACT &&
-        isCall(action, 'mt_transfer', '1') &&
+        isCall(action, 'mt_transfer', '1', MT_TRANSFER_GAS) &&
         sameJson(action.args, { receiver_id: op.to, token_id: op.token, amount: op.amount })
       );
     case 'swap':
     case 'cross_chain_withdraw': {
-      if (receiver_id !== INTENTS_CONTRACT || !isCall(action, 'mt_transfer', '1')) return false;
+      if (
+        receiver_id !== INTENTS_CONTRACT ||
+        !isCall(action, 'mt_transfer', '1', MT_TRANSFER_GAS)
+      ) {
+        return false;
+      }
       const [token, amount] =
         op.kind === 'swap' ? [op.token_in, op.amount_in] : [op.token, op.amount];
       const depositAddress = depositAddressOf(msg);

@@ -29,7 +29,7 @@ export type BalanceResponse = Schemas['BalanceResponse'];
 export type TokensResponse = Schemas['TokensResponse'];
 /** The enclave's key of a wallet's wallet contract (`GET /wallet/v1/contract/key`). */
 export type WalletContractKeyResponse = Schemas['WalletContractKeyResponse'];
-/** The account that is a wallet's wallet contract, and the agent's key read from it. */
+/** The account that is a wallet's wallet contract, the agent's key and its hash read from the chain. */
 export type WalletContractResponse = Schemas['WalletContractResponse'];
 export type PutBindingRequest = Schemas['PutBindingRequest'];
 export type BindingResponse = Schemas['BindingResponse'];
@@ -452,29 +452,36 @@ export class OutlayerClient {
   // ------- On-chain custody: the wallet's wallet contract -------
 
   /**
-   * The enclave's Ed25519 public key of this wallet's wallet contract, in hex:
-   * the second half of the pair of keys the wallet contract's `w_init` takes
-   * (the first is the agent's own public key, `AgentKey.publicKey`). For a
-   * wallet with an owner; any other wallet is refused with `400`. The answer
-   * carries the keystore's signed statement of the key: hold it to
-   * `verifyTeeKey` before the key is used.
+   * The hash of the enclave's ML-DSA-65 public key of this wallet's wallet
+   * contract, in hex: the second half of the pair of key hashes the wallet
+   * contract's `w_init` takes (the first is the hash of the agent's own
+   * public key, `AgentKey.keyHash`). For a wallet with an owner; any other
+   * wallet is refused with `400`. The answer carries the keystore's signed
+   * statement of the hash: hold it to `verifyTeeKey` before it is used.
    */
   getWalletContractKey(): Promise<WalletContractKeyResponse> {
     return runWithRetry(() => this.client.GET('/wallet/v1/contract/key'), this.retry);
   }
 
   /**
-   * Name the account that is this wallet's wallet contract. The account's pair
-   * of keys is read from the chain, and its second half has to be the key
-   * {@link getWalletContractKey} returns: an account set up for another wallet
-   * is refused with `400`. Naming the account again reads its pair again.
+   * Name the account that is this wallet's wallet contract, with the agent's
+   * public key (`AgentKey.publicKey`). The account's pair of key hashes is
+   * read from the chain: its first half has to be the hash of that key, and
+   * its second half the hash {@link getWalletContractKey} returns. An account
+   * set up for another wallet or another agent key is refused with `400`.
+   * Naming the account again reads its pair again; a wallet that has a
+   * wallet contract is named with no other account (`409`), and moves only
+   * by a setup its owner finishes.
    *
    * The operations of the wallet contract are run with `WalletContract`, each
    * request signed by the agent's key.
    */
-  putWalletContract(accountId: string): Promise<WalletContractResponse> {
+  putWalletContract(accountId: string, agentPublicKey: string): Promise<WalletContractResponse> {
     return runWithRetry(
-      () => this.client.PUT('/wallet/v1/contract', { body: { account_id: accountId } }),
+      () =>
+        this.client.PUT('/wallet/v1/contract', {
+          body: { account_id: accountId, agent_public_key: agentPublicKey },
+        }),
       this.retry,
     );
   }

@@ -9,27 +9,25 @@
  * builds itself, reads through its own NEAR RPC that the key that made it is
  * a full-access key of the owner, derives its key from the signature, and
  * takes the account only when it is one this owner's setup can make (the `0s`
- * address of the agent's key and the TEE's key the keystore stated, the
- * owner's account, or an account under it) and the chain shows it holds that
- * pair.
+ * address of the hashes of the agent's key and of the TEE's key the keystore
+ * stated, the owner's account, or an account under it) and the chain shows it
+ * holds that pair of hashes.
  */
 
 import { NETWORK_BASE_URLS, type Network } from '../http.js';
-import { SealOpenError, openWith } from '../seal.js';
-import { base58Bytes, base58Encode, base64Decode, toHex, utf8 } from './bytes.js';
+import {
+  AGENT_KEY_SEALED_LEN,
+  openAgentKey,
+  recipientKeyHash,
+  recipientKeyPair,
+} from './agentSeal.js';
+import { INSPECT, base58Bytes, base58Encode, base64Bytes, base64Encode, toHex } from './bytes.js';
 import { WALLET_CONTRACT_CODE_HASH_HEX, deterministicAccount } from './deterministic.js';
 import { CustodyError } from './errors.js';
 import { AgentKey, agentKeyRequest, agentKeySeed } from './keys.js';
 import { verifyNep413 } from './nep413.js';
-import { isFullAccessKey, walletContractPair } from './rpc.js';
+import { accountBuild, isFullAccessKey, walletContractPair } from './rpc.js';
 import { KEYSTORE_DAO_IDS, NEAR_RPC_URLS, verifyTeeKey } from './teeKey.js';
-
-/**
- * The first byte of a sealed agent key: the owner's signature and its key.
- * Not the byte of a component's sealed input, so neither opens as the other;
- * a seal of anything else (a seed) is refused.
- */
-export const AGENT_KEY_SEALED_FORMAT = 0x03;
 
 /** What a setup's sealed agent key holds: the owner's signature and the key that made it. */
 export interface OwnerSignature {
@@ -40,22 +38,47 @@ export interface OwnerSignature {
 }
 
 /**
- * The agent's one-time key of a setup. The owner's page seals the owner's
- * signature to it; only this object opens what was sealed.
+ * The agent's one-time X-Wing key of a setup. The owner's page seals the
+ * owner's signature to it; only this object opens what was sealed. The
+ * secret is in a field no property listing, `JSON.stringify` or
+ * `console.log` reaches. {@link SetupKey.destroy} it once the agent's key is
+ * stored.
  */
 export class SetupKey {
-  private constructor(
-    private readonly pair: CryptoKeyPair,
-    /** The X25519 public key, 32 bytes in hex: what a setup is opened with. */
-    readonly publicKey: string,
-  ) {}
+  /** The public key, 1216 bytes in base64: what a setup is opened with. */
+  readonly publicKey: string;
+  /** SHA3-256 of the public key, in hex: what the setup link carries as `to`. */
+  readonly hash: string;
+  #secret: Uint8Array | null;
 
-  static async generate(): Promise<SetupKey> {
-    const subtle = globalThis.crypto.subtle;
-    const pair = (await subtle.generateKey({ name: 'X25519' }, false, [
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    return new SetupKey(pair, toHex(new Uint8Array(await subtle.exportKey('raw', pair.publicKey))));
+  private constructor(secret: Uint8Array) {
+    const pair = recipientKeyPair(secret);
+    this.#secret = secret;
+    this.publicKey = base64Encode(pair.publicKey);
+    this.hash = toHex(recipientKeyHash(pair.publicKey));
+    if (pair.secretKey !== secret) pair.secretKey.fill(0);
+  }
+
+  static generate(): SetupKey {
+    return new SetupKey(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+  }
+
+  /** The public parts: what `JSON.stringify` writes of a key. */
+  toJSON(): { publicKey: string; hash: string } {
+    return { publicKey: this.publicKey, hash: this.hash };
+  }
+
+  [INSPECT](): string {
+    return `SetupKey { hash: '${this.hash}' }`;
+  }
+
+  /**
+   * Wipes the secret. After it nothing sealed to this key opens: call it once
+   * the agent's key is stored and the sealed key is dropped.
+   */
+  destroy(): void {
+    this.#secret?.fill(0);
+    this.#secret = null;
   }
 
   /**
@@ -64,29 +87,24 @@ export class SetupKey {
    * signature: {@link collectSetup} does.
    */
   async open(sealedBase64: string, walletId: string): Promise<OwnerSignature> {
-    const sealed = base64Decode(sealedBase64);
-    if (sealed[0] !== AGENT_KEY_SEALED_FORMAT || sealed.length !== 1 + 32 + 64 + 32 + 16) {
+    if (!this.#secret) {
+      throw new CustodyError('this one-time key was destroyed: it opens nothing');
+    }
+    const sealed = base64Bytes(sealedBase64, AGENT_KEY_SEALED_LEN);
+    if (!sealed) {
       throw new CustodyError(
-        "this is not a sealed owner's signature: an owner's page of this version seals the signature and its key",
+        `this is not a sealed owner's signature: ${AGENT_KEY_SEALED_LEN} bytes in base64 with padding`,
       );
     }
-    let opened: Uint8Array;
-    try {
-      opened = await openWith(
-        this.pair,
-        sealed,
-        utf8(`outlayer:wallet-contract:agent-key:${walletId}`),
-        AGENT_KEY_SEALED_FORMAT,
-      );
-    } catch (error) {
-      if (!(error instanceof SealOpenError)) throw error;
+    const opened = await openAgentKey(this.#secret, walletId, sealed);
+    if (!opened) {
       throw new CustodyError(
-        'the sealed agent key does not open: it was sealed to another key or for another wallet',
+        'the sealed agent key does not open: it is not a seal of this format, or it was sealed to another key or for another wallet',
       );
     }
     return {
-      signature: opened.slice(0, 64),
-      publicKey: `ed25519:${base58Encode(opened.slice(64, 96))}`,
+      signature: opened.signature,
+      publicKey: `ed25519:${base58Encode(opened.publicKey)}`,
     };
   }
 }
@@ -135,12 +153,48 @@ interface CollectOptions extends SetupOptions {
    */
   owner: string;
   /**
-   * The agent's OutLayer wallet id, when the agent recorded it: the setup
-   * must be of this wallet. Without it the setup's own id is used; the
-   * owner's signature names the wallet, so a setup of another one makes a key
-   * no wallet contract of this wallet holds, and is refused.
+   * The agent's OutLayer wallet id, as `register()` returned it, never from
+   * an answer about the setup: the setup, the owner's signature and the TEE's
+   * key are taken only for this wallet.
    */
-  walletId?: string;
+  walletId: string;
+  /**
+   * Where the agent keeps what was collected: called once everything is
+   * verified, with the account, the key, the seed and the hash of the TEE's
+   * key. Store the seed, read it back, and return; a failure here leaves the
+   * sealed key with the API, to be collected again. Once it returns, the API
+   * is told to drop the sealed key and the one-time key is destroyed. Without
+   * it nothing is dropped: the agent stores the seed itself and then calls
+   * {@link dropSealedKey}.
+   */
+  store?: (collected: StoredSetup) => void | Promise<void>;
+}
+
+/** What the agent stores of a setup: what `store` of {@link collectSetup} is called with. */
+export interface StoredSetup {
+  /** The wallet contract's account. */
+  account: string;
+  key: AgentKey;
+  /**
+   * The agent's secret, raw: the 32-byte seed of `key`. Whoever reads these
+   * bytes holds the agent's key; they go to the agent's secret store and
+   * nowhere else, never into a log or an error.
+   */
+  seed: Uint8Array;
+  /** The hash of the TEE's key of the pair, in hex: `teeKeyHash` of {@link WalletContract}. */
+  teeKeyHash: string;
+}
+
+/** What {@link collectSetup} returns once the owner has finished. */
+export interface CollectedSetup extends StoredSetup {
+  /**
+   * Whether the API was told to drop the sealed key and answered. `false`
+   * without `store`, and when the call failed after `store` returned: the
+   * seed is stored either way, and {@link dropSealedKey} drops the sealed key.
+   */
+  sealedKeyDropped: boolean;
+  /** Why the sealed key was not dropped, when the call was made and failed. */
+  dropError?: unknown;
 }
 
 async function setupCall(
@@ -179,57 +233,95 @@ async function setupCall(
  * returns the agent's key. Opening again replaces the setup.
  */
 export async function openSetup(options: SetupOptions): Promise<OpenedSetup> {
-  const key = await SetupKey.generate();
+  const key = SetupKey.generate();
   const answer = await setupCall(options, 'POST', { recipient_public_key: key.publicKey });
-  const token = String(answer.token);
+  const { token, expires_at } = answer;
+  // The token goes into the link the owner opens: a token of any other form
+  // could carry a second `to`, the hash of a key of the API's own.
+  if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
+    throw new CustodyError(
+      "the API's answer carries no setup token (32 bytes in lowercase hex): no link was made",
+    );
+  }
+  if (typeof expires_at !== 'string') {
+    throw new CustodyError("the API's answer does not say when the setup expires");
+  }
   const appUrl = (options.appUrl ?? 'https://app.outlayer.ai').replace(/\/+$/, '');
   return {
     // In the fragment: the browser sends it to no server, so the token reaches
-    // no log, proxy or link preview. `to` is the key the page seals the
-    // agent's key to: it reaches the page from the agent, never from the API.
-    url: `${appUrl}/wallet/custody#setup=${token}&to=${key.publicKey}`,
+    // no log, proxy or link preview. `to` is the hash of the key the page
+    // seals the agent's key to: it reaches the page from the agent, never
+    // from the API, and the page seals only to a key that hashes to it. It
+    // stands first, ahead of anything the API supplied.
+    url: `${appUrl}/wallet/custody#to=${key.hash}&setup=${token}`,
     token,
-    expiresAt: String(answer.expires_at),
+    expiresAt: expires_at,
     key,
   };
 }
 
 /**
+ * Tell the API to drop the sealed key of the wallet's finished setup. Call it
+ * once the agent's seed is stored and read back: after it only the owner can
+ * derive the key again, by signing again. `key`, when given, is destroyed
+ * once the API has answered. Calling it again answers the same.
+ */
+export async function dropSealedKey(options: SetupOptions, key?: SetupKey): Promise<void> {
+  await setupCall(options, 'POST', undefined, '/wallet/v1/contract/setup/collected');
+  key?.destroy();
+}
+
+/**
  * What the owner left: the wallet contract's account and the agent's key,
- * with the TEE's public key of the pair for {@link WalletContract}. `null`
- * while the owner has not finished.
+ * with the hash of the TEE's key of the pair for {@link WalletContract}.
+ * `null` while the owner has not finished.
  *
  * Nothing of it is taken from the API. The owner's signature has to verify
  * (NEP-413) over the agent key's message for `owner` and the wallet, by a key
  * the NEAR RPC shows as a full-access key of `owner`; the agent's key is
- * derived from it here, as the owner's page derives it; the TEE's key has to
- * come with the statement of a keystore the DAO approves, for `owner` and
- * this wallet; and the account has to be the `0s` address of that pair on an
- * accepted build, `owner` itself, or an account under `owner`
- * (`….<owner>`), and answer on chain with exactly that pair. Any other
- * account is refused whatever it answers: anyone can deploy a contract whose
- * `w_public_key` returns a pair. `owner`'s own accounts are the owner's to
- * keep: what else runs there, and which keys it holds, is trusted with the
- * owner.
+ * derived from it here, as the owner's page derives it; the hash of the TEE's
+ * key has to come with the statement of a keystore the DAO approves, for
+ * `owner`, this wallet, this standard and an accepted root; and the account
+ * has to be the `0s` address of the two hashes on an accepted build, `owner`
+ * itself, or an account under `owner` (`….<owner>`), and answer on chain with
+ * exactly that pair of hashes. Any other account is refused whatever it
+ * answers: anyone can deploy a contract whose `w_public_key` returns a pair.
+ * `owner`'s own accounts are the owner's to keep: what else runs there, and
+ * which keys it holds, is trusted with the owner.
  *
- * `seed` is the agent's secret: store it where the agent keeps its secrets
- * and make the key again with `AgentKey.fromSeed(seed)`. The setup's one-time
- * key opens it once; after that only the owner can derive it again.
+ * `seed` is the agent's secret: store it where the agent keeps its secrets,
+ * outside OutLayer, and make the key again with `AgentKey.fromSeed(seed)`.
+ * The sealed key stays with the API until the agent says it has the seed:
+ * give `store` and the API is told to drop it once `store` has returned
+ * (`sealedKeyDropped` says whether it answered; a failure there loses
+ * nothing and is retried with {@link dropSealedKey}), or store the seed
+ * yourself and call {@link dropSealedKey}. After the drop only the owner can
+ * derive the key again. A setup whose sealed key was dropped is refused.
  */
 export async function collectSetup(
   options: CollectOptions,
   key: SetupKey,
-): Promise<{ account: string; key: AgentKey; seed: Uint8Array; teePublicKey: string } | null> {
+): Promise<CollectedSetup | null> {
   const answer = await setupCall(options, 'GET');
   if (answer.done !== true) return null;
   const owner = options.owner;
   if (typeof owner !== 'string' || owner === '') {
     throw new CustodyError("`owner` is the wallet's owner account: the agent's key is held to it");
   }
-  const walletId = String(answer.wallet_id);
-  if (options.walletId !== undefined && options.walletId !== walletId) {
+  const walletId = options.walletId;
+  if (typeof walletId !== 'string' || walletId === '') {
     throw new CustodyError(
-      `the setup is of the wallet ${walletId}, not of this agent's wallet ${options.walletId}`,
+      "`walletId` is the agent's OutLayer wallet id, as `register()` returned it: the setup is held to it",
+    );
+  }
+  if (answer.wallet_id !== walletId) {
+    throw new CustodyError(
+      `the setup is of the wallet ${JSON.stringify(answer.wallet_id)}, not of this agent's wallet ${walletId}`,
+    );
+  }
+  if (typeof answer.sealed_agent_key !== 'string') {
+    throw new CustodyError(
+      "the setup was collected and its sealed key is gone: the agent's key is the seed stored then, or the agent opens a new setup for its owner",
     );
   }
   const network = options.network ?? 'mainnet';
@@ -239,7 +331,7 @@ export async function collectSetup(
   };
 
   // The owner's signature, over the message the agent builds itself.
-  const signed = await key.open(String(answer.sealed_agent_key), walletId);
+  const signed = await key.open(answer.sealed_agent_key, walletId);
   const request = agentKeyRequest(owner, walletId);
   const signerKey = base58Bytes(signed.publicKey.slice('ed25519:'.length)) ?? new Uint8Array();
   if (!(await verifyNep413(signerKey, signed.signature, request))) {
@@ -253,14 +345,16 @@ export async function collectSetup(
     );
   }
   const seed = agentKeySeed(signed.signature, owner, walletId);
-  const agentKey = await AgentKey.fromSeed(seed);
+  // the signature is the key's material: the seed is all that is kept of it
+  signed.signature.fill(0);
+  const agentKey = AgentKey.fromSeed(seed);
   if (agentKey.publicKey !== answer.agent_public_key) {
     throw new CustodyError(
       "the key the owner's signature makes is not the agent's key the API recorded",
     );
   }
 
-  const teePublicKey = await verifyTeeKey(
+  const teeKeyHash = await verifyTeeKey(
     await setupCall(options, 'GET', undefined, '/wallet/v1/contract/key'),
     {
       owner,
@@ -271,20 +365,22 @@ export async function collectSetup(
   );
 
   // The account is one this owner's setup can make: the 0s address of the
-  // agent's key and this wallet's TEE key on an accepted build (the address
-  // commits to the build and the pair, so nothing else runs there), the
-  // owner's own account, or an account under it. The API names the account,
-  // and a contract anyone deployed can answer with this pair.
-  const account = String(answer.account_id);
+  // hashes of the agent's key and of this wallet's TEE key on an accepted
+  // build (the address commits to the build and the pair, so nothing else
+  // runs there), the owner's own account, or an account under it. The API
+  // names the account, and a contract anyone deployed can answer with this
+  // pair.
+  const account = answer.account_id;
+  if (typeof account !== 'string') {
+    throw new CustodyError('the setup names no account for the wallet contract');
+  }
   const builds = options.walletContractBuilds ?? [WALLET_CONTRACT_CODE_HASH_HEX];
   if (!builds.every((build) => /^[0-9a-f]{64}$/.test(build))) {
     throw new CustodyError('`walletContractBuilds` are code hashes: 32 bytes in lowercase hex');
   }
   if (/^0s[0-9a-f]{40}$/.test(account)) {
     if (
-      !builds.some(
-        (build) => account === deterministicAccount(agentKey.publicKey, teePublicKey, build),
-      )
+      !builds.some((build) => account === deterministicAccount(agentKey.keyHash, teeKeyHash, build))
     ) {
       throw new CustodyError(
         `${account} is not the wallet contract of the agent's key and this wallet's TEE key on the builds ${builds.join(', ')}`,
@@ -295,19 +391,34 @@ export async function collectSetup(
       `${account} is not the 0s address of the agent's key and this wallet's TEE key, ${owner}, or an account under ${owner}; it was not taken`,
     );
   }
-  // And it holds exactly this pair, read from the chain.
+  // It runs one of the builds, read from the chain: a named account can run
+  // any contract that answers `w_public_key` with this pair.
+  const build = await accountBuild(chain, account);
+  if (build === null || !builds.includes(build)) {
+    throw new CustodyError(
+      build === null
+        ? `${account} runs no wallet contract on chain`
+        : `${account} runs the build ${build}, not one of ${builds.join(', ')}; it was not taken`,
+    );
+  }
+  // And it holds exactly this pair of hashes, read from the chain.
   const pair = await walletContractPair(chain, account);
-  if (pair !== agentKey.publicKey + teePublicKey) {
+  if (pair !== agentKey.keyHash + teeKeyHash) {
     throw new CustodyError(
       pair === null
         ? `${account} runs no wallet contract on chain`
-        : `${account} holds another pair of keys on chain than the agent's key and this wallet's TEE key`,
+        : `${account} holds another pair of key hashes on chain than those of the agent's key and this wallet's TEE key`,
     );
   }
-  return {
-    account,
-    key: agentKey,
-    seed,
-    teePublicKey,
-  };
+  const stored: StoredSetup = { account, key: agentKey, seed, teeKeyHash };
+  if (!options.store) return { ...stored, sealedKeyDropped: false };
+  await options.store(stored);
+  // The seed is stored: a drop that fails now loses nothing, and is not a
+  // reason to return without the key.
+  try {
+    await dropSealedKey(options, key);
+  } catch (dropError) {
+    return { ...stored, sealedKeyDropped: false, dropError };
+  }
+  return { ...stored, sealedKeyDropped: true };
 }

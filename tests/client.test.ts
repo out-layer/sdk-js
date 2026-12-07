@@ -2824,33 +2824,53 @@ describe('Limit orders', () => {
 
 describe('On-chain custody: the wallet contract of a wallet', () => {
   const tee = 'cd'.repeat(32);
-  const agent = 'ab'.repeat(32);
+  // the shapes the API carries: a public key in base64, a key hash in hex
+  const agent = btoa(String.fromCharCode(...new Uint8Array(1952).fill(0xab)));
+  const agentHash = 'ef'.repeat(32);
+  const contract = {
+    account_id: 'trader.alice.near',
+    agent_public_key: agent,
+    agent_key_hash: agentHash,
+  };
 
   it('reads the enclave key the wallet contract is initialised with', async () => {
     server.use(
       http.get(`${BASE}/wallet/v1/contract/key`, ({ request }) => {
         expect(request.headers.get('authorization')).toBe(`Bearer ${apiKey}`);
-        return HttpResponse.json({ tee_public_key: tee });
+        return HttpResponse.json({
+          tee_key_hash: tee,
+          standard: 'wallet-two-key-ml-dsa-65',
+          root: 'ckd-bls12-381:0',
+          scope: 'owner:alice.near:1',
+          keystore_public_key: 'ed25519:FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z',
+          tee_key_signature: '5e'.repeat(64),
+        });
       }),
     );
     const client = new OutlayerClient({ apiKey });
     const r = await client.getWalletContractKey();
-    expect(r.tee_public_key).toBe(tee);
+    expect(r.tee_key_hash).toBe(tee);
+    expect(r.standard).toBe('wallet-two-key-ml-dsa-65');
+    expect(r.root).toBe('ckd-bls12-381:0');
   });
 
-  it('names the account and returns the agent key read from the chain', async () => {
+  it("names the account with the agent's key and returns what the chain holds for it", async () => {
     server.use(
       http.put(`${BASE}/wallet/v1/contract`, async ({ request }) => {
-        // The body is the account and nothing else: the route refuses a field
-        // it does not name.
-        expect(await request.json()).toEqual({ account_id: 'trader.alice.near' });
-        return HttpResponse.json({ account_id: 'trader.alice.near', agent_public_key: agent });
+        // The body is the account and the agent's key, and nothing else: the
+        // route refuses a field it does not name.
+        expect(await request.json()).toEqual({
+          account_id: 'trader.alice.near',
+          agent_public_key: agent,
+        });
+        return HttpResponse.json(contract);
       }),
     );
     const client = new OutlayerClient({ apiKey });
-    const r = await client.putWalletContract('trader.alice.near');
+    const r = await client.putWalletContract('trader.alice.near', agent);
     expect(r.account_id).toBe('trader.alice.near');
     expect(r.agent_public_key).toBe(agent);
+    expect(r.agent_key_hash).toBe(agentHash);
   });
 
   it('refuses an account set up for another wallet as a bad request', async () => {
@@ -2867,18 +2887,16 @@ describe('On-chain custody: the wallet contract of a wallet', () => {
       ),
     );
     const client = new OutlayerClient({ apiKey });
-    await expect(client.putWalletContract('other.near')).rejects.toBeInstanceOf(BadRequestError);
+    await expect(client.putWalletContract('other.near', agent)).rejects.toBeInstanceOf(
+      BadRequestError,
+    );
   });
 
   it('reads the wallet contract', async () => {
-    server.use(
-      http.get(`${BASE}/wallet/v1/contract`, () =>
-        HttpResponse.json({ account_id: 'trader.alice.near', agent_public_key: agent }),
-      ),
-    );
+    server.use(http.get(`${BASE}/wallet/v1/contract`, () => HttpResponse.json(contract)));
     const client = new OutlayerClient({ apiKey });
     const r = await client.getWalletContract();
-    expect(r).toEqual({ account_id: 'trader.alice.near', agent_public_key: agent });
+    expect(r).toEqual(contract);
   });
 
   it('answers a wallet with no wallet contract as not found', async () => {

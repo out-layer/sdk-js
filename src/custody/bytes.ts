@@ -5,6 +5,12 @@
 
 import { CustodyError } from './errors.js';
 
+/**
+ * What Node's `util.inspect` and `console.log` call to print an object: an
+ * object holding a secret answers it with its public parts.
+ */
+export const INSPECT: unique symbol = Symbol.for('nodejs.util.inspect.custom') as never;
+
 /** The UTF-8 bytes of `text`. */
 export const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -45,9 +51,34 @@ export function fromHex(text: string, length: number): Uint8Array {
   return hexBytes(text) as Uint8Array;
 }
 
+/**
+ * The bytes of standard base64 with padding, in its one spelling (what the
+ * wallet contract and the API take); throws on any other text.
+ */
+export function base64Strict(text: string): Uint8Array {
+  if (text.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) {
+    throw new CustodyError('expected standard base64 with padding');
+  }
+  const bytes = base64Decode(text);
+  if (base64Encode(bytes) !== text) throw new CustodyError('expected standard base64 with padding');
+  return bytes;
+}
+
 /** The bytes of standard base64; throws on text `atob` does not take. */
 export function base64Decode(text: string): Uint8Array {
   return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+}
+
+/**
+ * `length` bytes from standard base64 with padding, in its one spelling;
+ * `null` on any other text (url-safe, unpadded, spaced, another length).
+ */
+export function base64Bytes(text: string, length: number): Uint8Array | null {
+  if (text.length !== Math.ceil(length / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) {
+    return null;
+  }
+  const bytes = base64Decode(text);
+  return bytes.length === length && base64Encode(bytes) === text ? bytes : null;
 }
 
 /** Standard base64 of `bytes`, padded. */

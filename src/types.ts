@@ -5521,6 +5521,61 @@ export interface components {
             limits?: components["schemas"]["PolicyLimits"];
             time_restrictions?: components["schemas"]["TimeRestrictions"];
             rate_limit?: components["schemas"]["RateLimit"];
+            /** @description Addresses held to terms of their own, one entry per address. */
+            recipients?: components["schemas"]["RecipientRule"][];
+        };
+        /**
+         * @description An address with terms of its own, beside the general rules.
+         *
+         *     `exempt: true`: a payment to it on NEAR — `transfer`, `withdraw`,
+         *     `intents_transfer` — is outside the general caps: not counted in
+         *     `limits` and not held to them, not held to the hourly count, and not
+         *     put before the approvers by `approval`. A withdrawal to another chain
+         *     is not (an address names no chain; the same string elsewhere is
+         *     another holder), nor is a call or any other kind aimed at it.
+         *
+         *     `limits` + `over`: the address's own caps, counted over every
+         *     operation whose destination is the address (what a call's arguments
+         *     send is not seen). A delete naming it as beneficiary is refused. Past a
+         *     cap the operation is refused (`over: refuse`, the default) or answers
+         *     `pending_approval` (`over: ask`), whatever `approval.auto_up_to` and
+         *     `approval.excluded_types` say.
+         *
+         *     Exempt with caps of its own replaces the general caps for the address;
+         *     caps alone are counted in both. A rule does not list an address: under
+         *     a whitelist the address must be on `addresses.list`, and an entry for
+         *     an address the list refuses is refused when the policy is stored, as is
+         *     an entry that sets nothing, an address named twice, `over` without
+         *     caps, `over: ask` without a reachable quorum in `approval`, and a
+         *     member the schema does not name.
+         *
+         *     For an agent with a wallet contract: the contract `exempt` (what
+         *     returns there is never limited), the working account `exempt` with a
+         *     daily cap of its own and `over: ask` (what the agent takes out for a
+         *     piece of work).
+         */
+        RecipientRule: {
+            /** @description An account or address, matched as `addresses.list` matches (an EVM address in any letter case). */
+            address: string;
+            exempt?: boolean;
+            limits?: components["schemas"]["RecipientLimits"];
+            /** @enum {string} */
+            over?: "refuse" | "ask";
+        };
+        /** @description An address's own caps: maps of `token_id → amount` in the token's smallest unit (`native` in yoctoNEAR, `"*"` for every token). `per_transaction` is checked on every signature; `hourly`, `daily` and `monthly` against what the wallet sent to the address in the window. */
+        RecipientLimits: {
+            per_transaction?: {
+                [key: string]: string;
+            };
+            hourly?: {
+                [key: string]: string;
+            };
+            daily?: {
+                [key: string]: string;
+            };
+            monthly?: {
+                [key: string]: string;
+            };
         };
         /**
          * @description Per-period spending limits. The amount fields are maps of

@@ -495,6 +495,11 @@ paths:
     get:
       tags: [Meta]
       operationId: listTokens
+      security:
+        - BearerAuth: []
+        - OwnerSession: []
+      parameters:
+        - $ref: '#/components/parameters/OwnerWalletId'
       summary: List supported tokens
       description: |
         Returns the token catalog supported for swaps and cross-chain withdraws
@@ -3497,8 +3502,12 @@ paths:
     get:
       tags: [Requests]
       operationId: getRequest
+      security:
+        - BearerAuth: []
+        - OwnerSession: []
       summary: Get a single request's status
       parameters:
+        - $ref: '#/components/parameters/OwnerWalletId'
         - name: id
           in: path
           required: true
@@ -3522,10 +3531,77 @@ paths:
   # ============================================================================
   # Policy
   # ============================================================================
+  /wallet/v1/owner/wallets:
+    get:
+      tags: [Policy]
+      operationId: listOwnerWallets
+      summary: The wallets the signed-in owner holds
+      description: |
+        Every wallet whose scope is `owner:<the session's account>:<generation>`:
+        the wallets agents made from exit links the account completed. Each
+        names its NEAR account, its generation, whether that generation is the
+        owner's current one, its wallet contract when it has one, and whether
+        OutLayer holds a policy for it (the chain is the authority). Under the
+        same session the policy routes (`getPolicy`, `encryptPolicy`,
+        `signPolicy`, `openPolicy`, and `getRequest` for a policy write) take
+        `X-Wallet-Id` for a wallet of the current generation, and so does
+        `listTokens`, a catalog; `signPolicy` then signs for the session's
+        account as `caller` alone. At most three changes of one wallet's policy
+        over the version in force wait for its approvers at a time from the
+        owner's session, and three from the wallet's key (`409` beyond). A session
+        reaches no other wallet route.
+      security:
+        - OwnerSession: []
+      responses:
+        '200':
+          description: The owner's wallets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, generation, wallets]
+                properties:
+                  account:
+                    type: string
+                  generation:
+                    type: [integer, 'null']
+                    description: The owner's current generation; null for an account not registered for an exit.
+                  wallets:
+                    type: array
+                    items:
+                      type: object
+                      required: [wallet_id, account, generation, current, wallet_contract, policy]
+                      properties:
+                        wallet_id:
+                          type: string
+                        account:
+                          type: [string, 'null']
+                          description: The wallet's NEAR account (64 hex); its working account when it has a wallet contract.
+                        generation:
+                          type: integer
+                        current:
+                          type: boolean
+                        wallet_contract:
+                          type: [string, 'null']
+                        policy:
+                          type: boolean
+        '401':
+          description: '`session_required` or `session_replaced`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /wallet/v1/policy:
     get:
       tags: [Policy]
       operationId: getPolicy
+      security:
+        - BearerAuth: []
+        - OwnerSession: []
+      parameters:
+        - $ref: '#/components/parameters/OwnerWalletId'
       summary: Get current decrypted policy
       description: |
         Returns the wallet's current policy (decrypted by the keystore TEE),
@@ -3570,6 +3646,11 @@ paths:
     post:
       tags: [Policy]
       operationId: encryptPolicy
+      security:
+        - BearerAuth: []
+        - OwnerSession: []
+      parameters:
+        - $ref: '#/components/parameters/OwnerWalletId'
       summary: Encrypt a policy for on-chain storage
       description: |
         Sends a policy JSON to the keystore TEE for encryption. The returned
@@ -3633,6 +3714,11 @@ paths:
     post:
       tags: [Policy]
       operationId: signPolicy
+      security:
+        - BearerAuth: []
+        - OwnerSession: []
+      parameters:
+        - $ref: '#/components/parameters/OwnerWalletId'
       summary: Sign an encrypted policy (for on-chain submission)
       description: |
         The keystore signs the message the contract rebuilds —
@@ -3695,6 +3781,11 @@ paths:
     post:
       tags: [Policy]
       operationId: openPolicy
+      security:
+        - BearerAuth: []
+        - OwnerSession: []
+      parameters:
+        - $ref: '#/components/parameters/OwnerWalletId'
       summary: Read a policy's ciphertext, with the keystore's statement
       description: |
         The plaintext of a policy ciphertext of this wallet, exactly as it was
@@ -6932,6 +7023,19 @@ components:
         another.
 
   parameters:
+    OwnerWalletId:
+      name: X-Wallet-Id
+      in: header
+      required: false
+      description: >-
+        Under the owner's session (`OwnerSession`): the wallet the request is
+        for, one whose scope is `owner:<the session's account>:<its current
+        generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a
+        generation the owner left `409 conflict`. Not sent with the wallet's own
+        key.
+      schema:
+        type: string
+        format: uuid
     TaskId:
       name: id
       in: path

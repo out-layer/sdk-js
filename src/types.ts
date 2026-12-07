@@ -2018,6 +2018,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/wallet/v1/owner/wallets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The wallets the signed-in owner holds
+         * @description Every wallet whose scope is `owner:<the session's account>:<generation>`:
+         *     the wallets agents made from exit links the account completed. Each
+         *     names its NEAR account, its generation, whether that generation is the
+         *     owner's current one, its wallet contract when it has one, and whether
+         *     OutLayer holds a policy for it (the chain is the authority). Under the
+         *     same session the policy routes (`getPolicy`, `encryptPolicy`,
+         *     `signPolicy`, `openPolicy`, and `getRequest` for a policy write) take
+         *     `X-Wallet-Id` for a wallet of the current generation, and so does
+         *     `listTokens`, a catalog; `signPolicy` then signs for the session's
+         *     account as `caller` alone. At most three changes of one wallet's policy
+         *     over the version in force wait for its approvers at a time from the
+         *     owner's session, and three from the wallet's key (`409` beyond). A session
+         *     reaches no other wallet route.
+         */
+        get: operations["listOwnerWallets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/wallet/v1/policy": {
         parameters: {
             query?: never;
@@ -6698,6 +6730,8 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+        OwnerWalletId: string;
         /** @description A task's id — 1 to 80 of `a-z`, `0-9` and `-`. */
         TaskId: string;
         /**
@@ -6877,7 +6911,10 @@ export interface operations {
     listTokens: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -10010,7 +10047,10 @@ export interface operations {
     getRequest: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path: {
                 id: string;
             };
@@ -10032,10 +10072,56 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
-    getPolicy: {
+    listOwnerWallets: {
         parameters: {
             query?: never;
             header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The owner's wallets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        account: string;
+                        /** @description The owner's current generation; null for an account not registered for an exit. */
+                        generation: number | null;
+                        wallets: {
+                            wallet_id: string;
+                            /** @description The wallet's NEAR account (64 hex); its working account when it has a wallet contract. */
+                            account: string | null;
+                            generation: number;
+                            current: boolean;
+                            wallet_contract: string | null;
+                            policy: boolean;
+                        }[];
+                    };
+                };
+            };
+            /** @description `session_required` or `session_replaced`. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getPolicy: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -10057,7 +10143,10 @@ export interface operations {
     encryptPolicy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -10084,7 +10173,10 @@ export interface operations {
     signPolicy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -10111,7 +10203,10 @@ export interface operations {
     openPolicy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };

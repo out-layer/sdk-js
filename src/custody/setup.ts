@@ -153,7 +153,7 @@ interface CollectOptions extends SetupOptions {
    */
   owner: string;
   /**
-   * The agent's OutLayer wallet id, as `register()` returned it, never from
+   * The agent's OutLayer wallet id, as `GET /wallet/v1/address` answers it under its own key, never from
    * an answer about the setup: the setup, the owner's signature and the TEE's
    * key are taken only for this wallet.
    */
@@ -311,7 +311,7 @@ export async function collectSetup(
   const walletId = options.walletId;
   if (typeof walletId !== 'string' || walletId === '') {
     throw new CustodyError(
-      "`walletId` is the agent's OutLayer wallet id, as `register()` returned it: the setup is held to it",
+      "`walletId` is the agent's OutLayer wallet id, as `GET /wallet/v1/address` answers it: the setup is held to it",
     );
   }
   if (answer.wallet_id !== walletId) {

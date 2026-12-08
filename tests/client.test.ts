@@ -1265,7 +1265,9 @@ describe('client.policy', () => {
     );
     const client = new OutlayerClient({ apiKey });
     expect(await client.policy.open('AAAA')).toEqual(answer);
-    expect(receivedBody).toEqual({ encrypted_data: 'AAAA' });
+    expect(receivedBody).toEqual({ encrypted_data: 'AAAA', policy_of: 'agent' });
+    await client.policy.open('AAAA', 'wallet_contract');
+    expect(receivedBody).toEqual({ encrypted_data: 'AAAA', policy_of: 'wallet_contract' });
   });
 
   it('encrypt() POSTs rules and returns encrypted blob', async () => {
@@ -1298,11 +1300,12 @@ describe('client.policy', () => {
     server.use(
       http.post(`${BASE}/wallet/v1/sign-policy`, async ({ request }) => {
         receivedBody = await request.json();
-        const asked = (receivedBody as { unfreeze: boolean }).unfreeze;
+        const asked = receivedBody as { unfreeze: boolean; policy_of: string };
         return HttpResponse.json({
           signature_hex: 'deadbeef',
           public_key_hex: 'abc',
-          unfreeze: asked,
+          unfreeze: asked.unfreeze,
+          policy_of: asked.policy_of,
         });
       }),
     );
@@ -1312,14 +1315,28 @@ describe('client.policy', () => {
       encrypted_data: 'AAAA',
       caller: 'alice.testnet',
       unfreeze: false,
+      policy_of: 'agent',
     });
     expect(r.signature_hex).toBe('deadbeef');
-    await client.policy.sign('AAAA', 'alice.testnet', { unfreeze: true });
+    await client.policy.sign('AAAA', 'alice.testnet', { unfreeze: true, policyOf: 'wallet_contract' });
     expect(receivedBody).toEqual({
       encrypted_data: 'AAAA',
       caller: 'alice.testnet',
       unfreeze: true,
+      policy_of: 'wallet_contract',
     });
+  });
+
+  it('sign() refuses an answer for the other policy', async () => {
+    server.use(
+      http.post(`${BASE}/wallet/v1/sign-policy`, () =>
+        HttpResponse.json({ signature_hex: 'deadbeef', public_key_hex: 'abc', unfreeze: false, policy_of: 'agent' }),
+      ),
+    );
+    const client = new OutlayerClient({ apiKey });
+    await expect(client.policy.sign('AAAA', 'alice.testnet', { policyOf: 'wallet_contract' })).rejects.toThrow(
+      /answered the agent policy, but wallet_contract was asked/,
+    );
   });
 
   it('sign() refuses an answer that is both signed and held, or neither', async () => {

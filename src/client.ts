@@ -107,6 +107,7 @@ export type RequestStatusResponse = Schemas['RequestStatusResponse'];
 export type RequestListResponse = Schemas['RequestListResponse'];
 
 export type PolicyResponse = Schemas['PolicyResponse'];
+export type PolicyOf = Schemas['PolicyOf'];
 export type PolicyRules = Schemas['PolicyRules'];
 export type ApprovalConfig = Schemas['ApprovalConfig'];
 export type Capabilities = Schemas['Capabilities'];
@@ -180,8 +181,16 @@ export class PolicyAPI {
     private readonly retry: Required<RetryConfig>,
   ) {}
 
-  get(): Promise<PolicyResponse> {
-    return runWithRetry(() => this.client.GET('/wallet/v1/policy'), this.retry);
+  /**
+   * One of the wallet's policies: `agent` (the default), or `wallet_contract`
+   * for a wallet that has a wallet contract — each is its own entry on chain,
+   * under its own key (`wallet_pubkey`), with its own usage.
+   */
+  get(policyOf: PolicyOf = 'agent'): Promise<PolicyResponse> {
+    return runWithRetry(
+      () => this.client.GET('/wallet/v1/policy', { params: { query: { of: policyOf } } }),
+      this.retry,
+    );
   }
 
   /**
@@ -192,7 +201,8 @@ export class PolicyAPI {
    * the two. Before the ciphertext is signed into a transaction, pass the
    * answer to `verifyPolicyStatement` with your own wallet key, DAO and RPC,
    * and read the text it returns to see that it is the policy you asked for.
-   * The API passes the statement through and checks none of it.
+   * The API passes the statement through and checks none of it. Its
+   * `wallet_pubkey` is the key of the policy named by `policy_of`.
    */
   encrypt(body: EncryptPolicyRequest): Promise<EncryptPolicyResponse> {
     return runWithRetry(() => this.client.POST('/wallet/v1/encrypt-policy', { body }), this.retry);
@@ -204,9 +214,12 @@ export class PolicyAPI {
    * `encryptedData` from your own `get_wallet_policy` view call on the
    * contract and pass the answer to `verifyPolicyStatement`.
    */
-  open(encryptedData: string): Promise<OpenPolicyResponse> {
+  open(encryptedData: string, policyOf: PolicyOf = 'agent'): Promise<OpenPolicyResponse> {
     return runWithRetry(
-      () => this.client.POST('/wallet/v1/open-policy', { body: { encrypted_data: encryptedData } }),
+      () =>
+        this.client.POST('/wallet/v1/open-policy', {
+          body: { encrypted_data: encryptedData, policy_of: policyOf },
+        }),
       this.retry,
     );
   }
@@ -230,17 +243,21 @@ export class PolicyAPI {
    * (`status: 'pending_approval'`): the current policy's approvers vote on
    * `approval_id`, and once the threshold is met the signature is on
    * `requests.get(request_id)` (`result`), with the same four fields.
+   *
+   * `policyOf` names the policy the ciphertext is of (`agent` by default):
+   * a ciphertext of one does not sign as the other.
    */
   async sign(
     encryptedData: string,
     caller: string,
-    options: { unfreeze?: boolean } = {},
+    options: { unfreeze?: boolean; policyOf?: PolicyOf } = {},
   ): Promise<SignPolicyResponse> {
     const unfreeze = options.unfreeze ?? false;
+    const policyOf = options.policyOf ?? 'agent';
     const answer = await runWithRetry(
       () =>
         this.client.POST('/wallet/v1/sign-policy', {
-          body: { encrypted_data: encryptedData, caller, unfreeze },
+          body: { encrypted_data: encryptedData, caller, unfreeze, policy_of: policyOf },
         }),
       this.retry,
     );
@@ -266,6 +283,11 @@ export class PolicyAPI {
       throw new Error(
         `sign-policy answered unfreeze ${String(answered)}, but ${String(unfreeze)} was asked: do not store this write`,
       );
+    }
+    // A signature over the other policy's key would store this text there.
+    const of = (answer as { policy_of?: unknown }).policy_of;
+    if (of !== policyOf) {
+      throw new Error(`sign-policy answered the ${String(of)} policy, but ${policyOf} was asked: do not store this write`);
     }
     return answer;
   }

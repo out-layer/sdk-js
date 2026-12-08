@@ -11,7 +11,9 @@ With an `approval.threshold` in the policy, every operation that moves funds wai
 
 One rule makes an operation wait that would otherwise be refused: under an address whitelist with `rules.addresses.unlisted: 'ask'`, a payment to an address off the list answers `pending_approval` instead of `policy_denied`, however small its amount. Asked about: `transfer`, `withdraw`, `intents_transfer`, `cross_chain_withdraw` (each still held to its type, the limits and, for the last, its capability). Refused either way: `call`, `delete`, `limit_order`, `intents_storage_deposit`, `confidential`.
 
-An approval never raises a limit: an amount above `rules.limits` is refused, approved or not.
+An approval never raises a limit: an amount above `rules.limits` is refused, approved or not. A payment on NEAR to an exempt address (`rules.recipients`, [policy.md](policy.md)) never waits.
+
+A wallet with a wallet contract has two policies ([policy.md](policy.md), "Two policies"), and an approval is decided by the one the operation falls under: an operation of the wallet contract (type `wallet_contract`) and a change of the wallet contract's policy by the wallet contract's policy and its approvers; everything else by the agent's. The approval's detail names it (`policy_of`), and its `wallet_pubkey` — the key every vote names — is that policy's key, so a vote cast on one policy's approval releases nothing under the other.
 
 When that happens, the action's response carries `status: 'pending_approval'` and an `approval_id`:
 

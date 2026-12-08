@@ -158,7 +158,9 @@ An agent with on-chain custody keeps its main balance in a **wallet contract**:
 a NEAR account that runs the `wallet-two-key-ml-dsa-65` variant of the NEAR
 Intents wallet contract. The wallet contract executes a request only under two
 signatures, one by the agent's own key and one by a key in OutLayer's enclave,
-which signs only an operation the owner's policy allows. Both keys are
+which signs only an operation the wallet contract's own policy allows
+(`policy_of: 'wallet_contract'`, apart from the working account's: see
+[docs/policy.md](docs/policy.md), "Two policies"). Both keys are
 ML-DSA-65 (FIPS 204). The contract holds the hash of each public key; a
 signature travels with its key.
 
@@ -297,8 +299,10 @@ contract holds, so both come with the plaintext (`policy_json`) and the
 keystore's statement that this ciphertext encrypts exactly that text for this
 wallet. Pass the answer of `client.policy.encrypt()` — or of
 `client.policy.open(encryptedData)`, with `encrypted_data` from your own
-`get_wallet_policy` view call — together with your wallet's key
-(`ed25519:<hex>`), the ciphertext, the keystore DAO and a NEAR RPC. It
+`get_wallet_policy` view call — together with the key the policy is stored
+under (`ed25519:<hex>`: the wallet's own key for the agent's policy,
+`contract_policy_pubkey` of `client.getWalletContract()` for the wallet
+contract's), the ciphertext, the keystore DAO and a NEAR RPC. It
 returns the plaintext once the signature holds and the DAO approves the
 keystore; read the policy from that text before the ciphertext is signed into
 `store_wallet_policy`. The statement also names the hash a locked policy's
@@ -308,7 +312,8 @@ operation it signs, and reads the new policy only from the text returned.
 
 `collectSetup` refuses a key that is not the agent's key the API recorded.
 `client.getWalletContract()` reads the account, that public key and its hash
-back; it throws `NotFoundError` for a wallet with no wallet contract.
+back, with the key the wallet contract's policy is stored under
+(`contract_policy_pubkey`); it throws `NotFoundError` for a wallet with no wallet contract.
 `client.getWalletContractKey()` and
 `client.putWalletContract(account, agentPublicKey)` are the same steps for an
 owner who installs the contract without the page: the account is taken when
@@ -382,8 +387,8 @@ operation. A `failed` operation, and one `closed` after it was handed the
 enclave's half, hold the wallet the same way. Read it with
 `contract.get(waitingOperationId)`, relay it if it is still wanted, or ask
 again once its time has ended; there is no cancel.
-Operations are run one after another. Usage against the policy's limits is
-counted when the request is prepared, and it is not given back. `ask` and `relay` are
+Operations are run one after another. Usage against the wallet contract's
+policy's limits is counted when the request is prepared, and it is not given back. `ask` and `relay` are
 the steps of `run`, and `get` reads where an operation stands, for an agent
 that drives them itself.
 

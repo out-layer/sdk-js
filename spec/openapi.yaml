@@ -89,8 +89,10 @@ tags:
       Intents wallet contract (the standard `wallet-two-key-ml-dsa-65`). The
       wallet contract executes a request only under two ML-DSA-65
       signatures: one by the agent's own key and one by a key in OutLayer's
-      enclave, which signs only an operation the owner's policy allows. The
-      contract's state holds the hash of each key,
+      enclave, which signs only an operation the wallet contract's own policy
+      (`policy_of: wallet_contract`) allows; the agent's working account is
+      judged by the agent's policy (`policy_of: agent`). The contract's state
+      holds the hash of each key,
       `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ public key)`, and
       `w_public_key` answers the pair as 128 lowercase hex characters: the
       agent's hash, then the enclave's. What this mode adds is that the chain
@@ -3541,7 +3543,10 @@ paths:
         the wallets agents made from exit links the account completed. Each
         names its NEAR account, its generation, whether that generation is the
         owner's current one, its wallet contract when it has one, and whether
-        OutLayer holds a policy for it (the chain is the authority). Under the
+        OutLayer holds a policy for it (the chain is the authority); a wallet
+        with a wallet contract also names the key its contract's policy is
+        stored under (`contract_policy_pubkey`) and whether OutLayer holds that
+        policy (`contract_policy`) — see `PolicyOf`. Under the
         same session the policy routes (`getPolicy`, `encryptPolicy`,
         `signPolicy`, `openPolicy`, and `getRequest` for a policy write) take
         `X-Wallet-Id` for a wallet of the current generation, and so does
@@ -3570,7 +3575,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [wallet_id, account, generation, current, wallet_contract, policy]
+                      required: [wallet_id, account, generation, current, wallet_contract, policy, contract_policy_pubkey, contract_policy]
                       properties:
                         wallet_id:
                           type: string
@@ -3585,6 +3590,22 @@ paths:
                           type: [string, 'null']
                         policy:
                           type: boolean
+                          description: >-
+                            Whether OutLayer holds the agent's policy (`policy_of: agent`).
+                        contract_policy_pubkey:
+                          type: [string, 'null']
+                          description: >-
+                            The key the wallet contract's policy (`policy_of:
+                            wallet_contract`) is stored under on chain,
+                            `ed25519:<hex>`; null for a wallet with no wallet
+                            contract, or when it could not be read this time —
+                            ask again.
+                        contract_policy:
+                          type: [boolean, 'null']
+                          description: >-
+                            Whether OutLayer holds the wallet contract's policy,
+                            as `policy` says of the agent's; null for a wallet
+                            with no wallet contract.
         '401':
           description: '`session_required` or `session_replaced`.'
           content:
@@ -3602,13 +3623,29 @@ paths:
         - OwnerSession: []
       parameters:
         - $ref: '#/components/parameters/OwnerWalletId'
+        - name: of
+          in: query
+          required: false
+          description: >-
+            Which of the wallet's policies to read (`PolicyOf`): `agent`
+            (absent) or `wallet_contract`, for a wallet that has a wallet
+            contract.
+          schema:
+            $ref: '#/components/schemas/PolicyOf'
       summary: Get current decrypted policy
       description: |
-        Returns the wallet's current policy (decrypted by the keystore TEE),
-        plus the current usage counters used by velocity-limit checks.
+        Returns one of the wallet's policies (decrypted by the keystore TEE),
+        `of` (`PolicyOf`, absent: `agent`), plus the usage counters of that
+        policy's own purse used by its velocity-limit checks. The answer names
+        the policy (`policy_of`) and the key it is stored under on chain
+        (`wallet_pubkey`). `of=wallet_contract` for a wallet with no wallet
+        contract is `400 bad_request`.
 
         `policy` states whether a policy exists at all: `none` — no policy is
-        stored and every operation is allowed; `stored` — the `rules`,
+        stored and the built-in default judges: every operation but a call to
+        the intents contract (and, under `agent`, a raw signature with the
+        NEAR key). A wallet contract with no policy of its own is judged by
+        that default, never by the agent's policy; `stored` — the `rules`,
         `approval`, `capabilities` and `authorized_key_hashes` fields are the
         policy as written. A response without `policy` could not read the
         chain; it says nothing about the policy rather than guessing.
@@ -3637,6 +3674,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PolicyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -3653,11 +3692,15 @@ paths:
         - $ref: '#/components/parameters/OwnerWalletId'
       summary: Encrypt a policy for on-chain storage
       description: |
-        Sends a policy JSON to the keystore TEE for encryption. The returned
-        `encrypted_base64` is what gets stored in NEAR via
-        `store_wallet_policy(...)` after the keystore signs it; `policy_hash`
+        Sends a policy JSON to the keystore TEE for encryption, as the
+        wallet's policy `policy_of` (`PolicyOf`, absent: `agent`). The
+        returned `encrypted_base64` is what gets stored in NEAR via
+        `store_wallet_policy(...)` after the keystore signs it, under the key
+        the answer names (`wallet_pubkey`); `policy_hash`
         is the sha256 of the canonical plaintext that was encrypted — what a
         locked policy's approvers vote on, and the statement's `vote` line.
+        `policy_of: wallet_contract` for a wallet with no wallet contract is
+        `400 bad_request`.
 
         `approval.locked: true` is accepted only with a reachable quorum —
         `threshold` of at least 1 and at least that many approvers with an
@@ -3677,7 +3720,7 @@ paths:
         ```
         OUTLAYER_WALLET_POLICY/V1
         dao:<the keystore DAO's account>
-        wallet:<the wallet's key as the contract stores it, ed25519:<hex>>
+        wallet:<the policy's key as the contract stores it, ed25519:<hex>: wallet_pubkey>
         blob:<sha256 of the decoded bytes of encrypted_base64, hex>
         policy:<sha256 of the bytes of policy_json, hex>
         vote:<policy_hash: sha256 of the canonical JSON of policy_json, hex>
@@ -3723,7 +3766,11 @@ paths:
       description: |
         The keystore signs the message the contract rebuilds —
         `store_wallet_policy:v3:{wallet_pubkey}:{version}:{locked}:{unfreeze}:{valid_until}:{len}:{encrypted_data}:{caller}` —
-        with the wallet's key. The signature, the encrypted data, the public
+        with the key of the policy `policy_of` names (`PolicyOf`, absent:
+        `agent`): the wallet's own key for the agent's, the contract policy's
+        key for the wallet contract's (`400 bad_request` for a wallet with no
+        wallet contract). The answer names the policy (`policy_of`); each
+        policy has its own version, lock, approvers and cap of waiting changes. The signature, the encrypted data, the public
         key, and the `version`, `locked`, `unfreeze` and `valid_until` the
         answer carries form the payload for the on-chain
         `store_wallet_policy(...)` call: pass all four exactly as answered,
@@ -3774,6 +3821,14 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: >-
+            `conflict`: three changes of this policy over the version in force
+            already wait for its approvers from the same kind of asker.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -3803,8 +3858,11 @@ paths:
         statement's `vote` line, `policy_hash`, is the hash a locked policy's
         approvers vote on for that plaintext.
 
-        A ciphertext that is not this wallet's policy, or whose plaintext is
-        not JSON, is `400`. The keystore signs the statement with its ed25519
+        `policy_of` (`PolicyOf`, absent: `agent`) names which of the wallet's
+        policies the ciphertext is; the answer names it back. A ciphertext
+        that is not that policy of this wallet, whose plaintext is not JSON,
+        or `policy_of: wallet_contract` for a wallet with no wallet contract
+        is `400`. The keystore signs the statement with its ed25519
         registration key in the keystore DAO; a keystore without one opens
         nothing.
       requestBody:
@@ -3833,7 +3891,8 @@ paths:
       operationId: invalidatePolicyCache
       summary: Invalidate negative policy cache
       description: |
-        Forces the coordinator to drop its cached `no_policy` flag for a wallet.
+        Forces the coordinator to drop its cached `no_policy` flag for both of
+        a wallet's policies.
         Call this after submitting `store_wallet_policy(...)` on-chain so that
         subsequent operations pick up the new policy without waiting for the
         5-minute TTL to expire. `GET /wallet/v1/policy` does not depend on it:
@@ -6085,20 +6144,23 @@ paths:
       summary: Read this wallet's wallet contract
       description: |
         The account recorded as this wallet's wallet contract, the agent's
-        public key it was named with, and that key's hash as it was read from
-        the account at that time. 404 when the wallet has none.
+        public key it was named with, that key's hash as it was read from
+        the account at that time, and the key the wallet contract's policy is
+        stored under on chain (`contract_policy_pubkey`, see `PolicyOf`). 404
+        when the wallet has none.
       responses:
         '200':
           description: The wallet contract
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WalletContractResponse'
+                $ref: '#/components/schemas/WalletContractView'
               example:
                 account_id: trader.alice.near
                 agent_public_key: DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…
                 agent_key_hash: ced649c035b7743ac371cb48ae1f46980c1ab76ad097d903c5ef798b71e7a382
                 root: 'ckd-bls12-381:0'
+                contract_policy_pubkey: 'ed25519:5c7a0f3e9b1d2c4a6e8f00112233445566778899aabbccddeeff001122334455'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -6545,11 +6607,12 @@ paths:
         is sent. The answer says where the operation stands:
 
         * refused — a 4xx, and no operation exists under the `id`;
-        * `pending_approval` — the policy asks for approvers. `approval_id`
+        * `pending_approval` — the wallet contract's policy asks for its
+          approvers. `approval_id`
           names the vote, which is read and cast on like any other
           (`GET /wallet/v1/approval/{id}`, `POST /wallet/v1/approve/{id}`);
           its type is `wallet_contract`, and it lives 24 hours: asked again
-          later than that, approved or not, the operation is closed. The
+          later than that, approved or not, the operation is closed. That
           policy's `webhook_url` receives `approval_needed` with
           `operation_id` (this `id`), `approval_id`, `type` and `required`;
         * `awaiting_signature` — the operation is prepared: `message` is the
@@ -6698,9 +6761,19 @@ paths:
           $ref: '#/components/responses/AgentSignatureRefused'
         '403':
           description: >-
-            `policy_denied`: the owner's policy, or the enclave judging the
-            same operation again, refuses it; `message` says why.
-            `wallet_frozen`: the wallet is frozen.
+            `policy_denied`: the wallet contract's own policy (`policy_of:
+            wallet_contract`), or the enclave judging the same operation
+            again, refuses it, or that policy was stored by an account other
+            than the wallet's owner; `message` says why.
+            `wallet_frozen`: the wallet contract's policy is frozen, by the
+            owner's `freeze_wallet` of its entry (`contract_policy_pubkey`) or
+            by its own `frozen`. Each policy has its own freeze: a freeze of
+            the agent's entry alone stops the working account and leaves this
+            route running. To stop both, the owner sends one `freeze_wallet`
+            action per key in one transaction (the site's freeze on Wallets
+            does). Under a lock, the wallet contract's approvers lift its
+            freeze with a policy write carrying `unfreeze` and `policy_of:
+            wallet_contract`.
             `wallet_contract_refused`: the enclave does not serve the account
             as this wallet's wallet contract (no approved build, an extension,
             signatures switched off, or a pair that is not this wallet's);
@@ -6718,7 +6791,8 @@ paths:
             was prepared, did not succeed and is within its time;
             `waiting_operation_id` names it
             (`OperationWaitingResponse`). `wallet_busy`: another operation is
-            using this wallet (`WalletBusyResponse`).
+            using this wallet, one of its working account included: the lock is
+            the wallet's, across both policies (`WalletBusyResponse`).
           content:
             application/json:
               schema:
@@ -10575,78 +10649,54 @@ components:
           $ref: '#/components/schemas/RateLimit'
         recipients:
           type: array
-          description: Addresses held to terms of their own, one entry per address.
+          description: Addresses a payment on NEAR to which is not counted in the limits, one entry per address.
           items:
             $ref: '#/components/schemas/RecipientRule'
 
     RecipientRule:
       type: object
-      required: [address]
+      required: [address, exempt]
+      additionalProperties: false
       description: |
-        An address with terms of its own, beside the general rules.
+        An address a payment to which is outside the general caps.
 
-        `exempt: true`: a payment to it on NEAR — `transfer`, `withdraw`,
-        `intents_transfer` — is outside the general caps: not counted in
-        `limits` and not held to them, not held to the hourly count, and not
-        put before the approvers by `approval`. A withdrawal to another chain
-        is not (an address names no chain; the same string elsewhere is
-        another holder), nor is a call or any other kind aimed at it.
+        A payment to it on NEAR — `transfer`, `withdraw` to that account,
+        `intents_transfer` — is not counted in `limits` and not held to them,
+        not held to the hourly count (`rate_limit`, `limits.hourly_tx_count`),
+        and not put before the approvers by `approval`. Everything else still
+        applies: `frozen`, `transaction_types`, `allowed_tokens`, the address
+        list, `time_restrictions` and the capabilities. A withdrawal to another
+        chain is counted (an address names no chain; the same string elsewhere
+        is another holder), and so is a `call` or any other kind aimed at it: a
+        NEP-141 token sent back from the wallet's NEAR account is an
+        `ft_transfer` call, judged as one.
 
-        `limits` + `over`: the address's own caps, counted over every
-        operation whose destination is the address (what a call's arguments
-        send is not seen). A delete naming it as beneficiary is refused. Past a
-        cap the operation is refused (`over: refuse`, the default) or answers
-        `pending_approval` (`over: ask`), whatever `approval.auto_up_to` and
-        `approval.excluded_types` say.
+        Every payment is recorded under its recipient whatever the rules say,
+        and the payments to exempt addresses are taken off the totals when an
+        operation is judged: making an address exempt frees what was paid to it
+        earlier in the window, and dropping the exemption counts it again. The
+        `usage` a policy read returns is the gross total.
 
-        Exempt with caps of its own replaces the general caps for the address;
-        caps alone are counted in both. A rule does not list an address: under
-        a whitelist the address must be on `addresses.list`, and an entry for
-        an address the list refuses is refused when the policy is stored, as is
-        an entry that sets nothing, an address named twice, `over` without
-        caps, `over: ask` without a reachable quorum in `approval`, and a
-        member the schema does not name.
+        A rule does not list an address: under a whitelist the address must be
+        on `addresses.list`. An entry for an address the list refuses, an
+        address named twice, `exempt: false` and a member the schema does not
+        name are refused when the policy is stored.
 
-        For an agent with a wallet contract: the contract `exempt` (what
-        returns there is never limited), the working account `exempt` with a
-        daily cap of its own and `over: ask` (what the agent takes out for a
-        piece of work).
+        For an agent with a wallet contract, the contract is the address to
+        exempt in the agent's own policy (`policy_of: agent`): money taken out
+        for a piece of work returns to it whatever the working account's daily
+        limit. The return is still held to the token list: under the site's
+        protected start, NEAR and the tokens with a limit row, so a token
+        without one cannot be returned until the owner adds a row. A token on
+        the working account's NEAR account returns by an `ft_transfer` call,
+        which is counted and needs `call` allowed.
       properties:
         address:
           type: string
           description: An account or address, matched as `addresses.list` matches (an EVM address in any letter case).
         exempt:
           type: boolean
-        limits:
-          $ref: '#/components/schemas/RecipientLimits'
-        over:
-          type: string
-          enum: [refuse, ask]
-
-    RecipientLimits:
-      type: object
-      description: >-
-        An address's own caps: maps of `token_id → amount` in the token's
-        smallest unit (`native` in yoctoNEAR, `"*"` for every token).
-        `per_transaction` is checked on every signature; `hourly`, `daily`
-        and `monthly` against what the wallet sent to the address in the window.
-      properties:
-        per_transaction:
-          type: object
-          additionalProperties:
-            type: string
-        hourly:
-          type: object
-          additionalProperties:
-            type: string
-        daily:
-          type: object
-          additionalProperties:
-            type: string
-        monthly:
-          type: object
-          additionalProperties:
-            type: string
+          enum: [true]
 
     PolicyLimits:
       type: object
@@ -11097,15 +11147,52 @@ components:
         wallet_id:
           type: string
 
+    PolicyOf:
+      type: string
+      enum: [agent, wallet_contract]
+      default: agent
+      description: |
+        Which of a wallet's policies a request is about. A wallet with a
+        wallet contract has two, each an entry of its own in the policy
+        contract with its own key, version, lock, freeze, approvers, waiting
+        changes and spend counters: the agent's (`agent`), under the wallet's
+        own key, over what the enclave signs for the agent's working account
+        alone; and the wallet contract's (`wallet_contract`), under a key the
+        enclave derives for it (`contract_policy_pubkey`), over what the
+        enclave co-signs from the contract — every operation of
+        `/wallet/contract/v1/operations` is judged by it and counted in its
+        limits, never the agent's. The owner stores both in one transaction,
+        two `store_wallet_policy` actions. Nothing links the two entries:
+        `freeze_wallet` freezes the entry it names, and each is locked or
+        unlocked on its own. The wallet contract's entry stops what leaves the
+        wallet contract, the agent's stops the working account; freezing one
+        leaves the other running, so an owner who means to stop both sends one
+        `freeze_wallet` action per key in one transaction. If the agent's key
+        may have leaked, the wallet contract's entry is the one that stops
+        moves made with that key. The wallet contract's policy must
+        be stored by the wallet's exit owner: stored by any other account,
+        every operation of the wallet contract answers `403 policy_denied`.
+        The agent's policy is enforced whoever stored it. A wallet without a wallet contract
+        has the agent's policy alone; asking for `wallet_contract` there is
+        `400 bad_request`.
+
     PolicyResponse:
       type: object
-      required: [wallet_id, controller, frozen, policy_frozen, contract_frozen]
+      required: [wallet_id, policy_of, wallet_pubkey, controller, frozen, policy_frozen, contract_frozen]
       properties:
         wallet_id:
           type: string
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
+        wallet_pubkey:
+          type: string
+          description: >-
+            The key the policy is stored under on chain, `ed25519:<hex>`: the
+            wallet's own key for the agent's policy, `contract_policy_pubkey`
+            for the wallet contract's.
         controller:
           type: string
-          description: NEAR account that owns the policy.
+          description: The wallet's own key, `ed25519:<hex>`, whichever policy is read.
         frozen:
           type: boolean
           description: >-
@@ -11121,7 +11208,8 @@ components:
         contract_frozen:
           type: boolean
           description: >-
-            The contract's freeze alone (`freeze_wallet`): `unfreeze_wallet`
+            The policy contract's freeze of this entry (`freeze_wallet` under
+            `wallet_pubkey`), whichever policy `of` names: `unfreeze_wallet`
             lifts it, except while the policy is locked; then a policy write
             with `unfreeze`, which the approvers' quorum decides, lifts it and
             the lock stays.
@@ -11144,10 +11232,14 @@ components:
           type: string
           enum: [none, stored]
           description: |
-            Whether the wallet has a policy at all. `none`: no policy is
-            stored — every operation is allowed (the engine's own rules,
-            which no policy relaxes, still hold: account-control operations
-            on the extension door are refused for every wallet). `stored`:
+            Whether the policy `policy_of` names exists at all. `none`: no
+            policy is stored — the built-in default judges: every operation
+            but a call to the intents contract (and, under `agent`, a raw
+            signature with the NEAR key); the engine's own rules, which no
+            policy relaxes, still hold: account-control operations on the
+            extension door are refused for every wallet. A wallet contract
+            with no policy of its own is judged by that default, never by the
+            agent's policy. `stored`:
             a policy exists and `rules`, `approval`, `capabilities` and
             `authorized_key_hashes` are it, as written — every capability
             it does not name is at that capability's default, which is DENY
@@ -11171,10 +11263,10 @@ components:
           type: object
           additionalProperties: {}
           description: |
-            Current accumulated usage per token, per period — spent amounts
-            from the coordinator's counters, present whether or not a policy
-            is stored. Same shape as `PolicyLimits` — used for client-side
-            velocity-limit visualization.
+            Current accumulated usage per token, per period, of this policy's
+            own purse — spent amounts from the coordinator's counters, present
+            whether or not a policy is stored. Same shape as `PolicyLimits` —
+            used for client-side velocity-limit visualization.
 
     EncryptPolicyRequest:
       type: object
@@ -11182,6 +11274,8 @@ components:
       properties:
         wallet_id:
           type: string
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
         rules:
           $ref: '#/components/schemas/PolicyRules'
         approval:
@@ -11237,12 +11331,18 @@ components:
 
     EncryptPolicyResponse:
       type: object
-      required: [encrypted_base64, wallet_pubkey, policy_hash, policy_json, keystore_public_key, policy_statement_signature]
+      required: [encrypted_base64, policy_of, wallet_pubkey, policy_hash, policy_json, keystore_public_key, policy_statement_signature]
       properties:
         encrypted_base64:
           type: string
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
         wallet_pubkey:
           type: string
+          description: >-
+            The key the policy is stored under on chain, `ed25519:<hex>`: the
+            statement's `wallet` line and `store_wallet_policy`'s
+            `wallet_pubkey`.
         policy_hash:
           type: string
           description: >-
@@ -11277,11 +11377,15 @@ components:
           description: >-
             A policy's ciphertext, base64: `encrypted_data` of the contract's
             `get_wallet_policy`, or of a released policy update.
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
 
     OpenPolicyResponse:
       type: object
-      required: [policy_json, policy_hash, keystore_public_key, policy_statement_signature]
+      required: [policy_of, policy_json, policy_hash, keystore_public_key, policy_statement_signature]
       properties:
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
         policy_json:
           type: string
           description: >-
@@ -11317,11 +11421,13 @@ components:
         unfreeze:
           type: boolean
           description: >-
-            The write also lifts the contract's freeze (`freeze_wallet`); absent
-            is `false`. Under a lock the approvers vote on it with the rest of
+            The write also lifts the contract's freeze (`freeze_wallet`) of
+            the entry `policy_of` names, and of no other; absent is `false`. Under a lock the approvers vote on it with the rest of
             the write, and it is how a locked wallet is unfrozen: the contract
             refuses `unfreeze_wallet` while the policy is locked, and the lock
             stays.
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
 
     SignPolicyResponse:
       description: >-
@@ -11333,12 +11439,15 @@ components:
 
     SignedPolicy:
       type: object
-      required: [signature_hex, public_key_hex, version, locked, unfreeze, valid_until, policy_hash]
+      required: [policy_of, signature_hex, public_key_hex, version, locked, unfreeze, valid_until, policy_hash]
       properties:
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
         signature_hex:
           type: string
         public_key_hex:
           type: string
+          description: The key of the policy's entry, hex; `wallet_pubkey` is `ed25519:` and this.
         version:
           type: integer
           format: int64
@@ -11377,11 +11486,13 @@ components:
 
     PolicyUpdatePending:
       type: object
-      required: [status, approval_id, request_id, request_hash, required_approvals, request_data]
+      required: [status, policy_of, approval_id, request_id, request_hash, required_approvals, request_data]
       properties:
         status:
           type: string
           enum: [pending_approval]
+        policy_of:
+          $ref: '#/components/schemas/PolicyOf'
         approval_id:
           type: string
           format: uuid
@@ -11391,7 +11502,7 @@ components:
           description: >-
             Where the signature appears once the threshold is met:
             `GET /wallet/v1/requests/{request_id}` → `status: success`,
-            `result` = `{wallet_signature, public_key_hex, wallet_pubkey,
+            `result` = `{policy_of, wallet_signature, public_key_hex, wallet_pubkey,
             version, locked, unfreeze, valid_until, policy_hash, request_hash,
             encrypted_data, caller}`. `status: failed` with `result.error` when the
             keystore refused the votes or the policy moved on.
@@ -11410,9 +11521,10 @@ components:
           type: object
           additionalProperties: {}
           description: >-
-            What the approvers are approving: `policy_hash`, `version`,
+            What the approvers are approving: `policy_of` (the policy the
+            change is of, whose approvers decide it), `policy_hash`, `version`,
             `locked`, `unfreeze` (the write also lifts the contract's freeze),
-            `caller`, `wallet_pubkey`, `encrypted_data`, and
+            `caller`, `wallet_pubkey` (that policy's key), `encrypted_data`, and
             `policy_json` (the new policy's plaintext, byte for byte) with
             `keystore_public_key` and `policy_statement_signature`, the
             keystore's statement over it. An approver shows `policy_json`
@@ -11566,7 +11678,19 @@ components:
             nothing about the money. `null` for every other operation.
         wallet_pubkey:
           type: string
-          description: On-chain wallet pubkey bound into the approve/reject vote message.
+          description: >-
+            The key of the policy the approval is decided under, bound into the
+            approve/reject vote message: the wallet contract's policy key for
+            an operation of a wallet contract (`request_type:
+            wallet_contract`) and for a change of that policy, the wallet's own
+            key otherwise. A vote for one of a wallet's policies is never a
+            vote for the other. Empty when it could not be resolved.
+        policy_of:
+          type: [string, 'null']
+          enum: [agent, wallet_contract, null]
+          description: >-
+            Which of the wallet's policies (`PolicyOf`) the approval is decided
+            under; null when it could not be resolved.
         expires_at:
           type: string
           format: date-time
@@ -12173,6 +12297,22 @@ components:
             The key root the TEE's key of the wallet contract comes from, as
             the keystore named it when the account was recorded.
 
+    WalletContractView:
+      description: >-
+        The wallet contract on record, with the key its policy is stored under.
+      allOf:
+        - $ref: '#/components/schemas/WalletContractResponse'
+        - type: object
+          required: [contract_policy_pubkey]
+          properties:
+            contract_policy_pubkey:
+              type: string
+              pattern: '^ed25519:[0-9a-f]{64}$'
+              description: >-
+                The key the wallet contract's policy (`policy_of:
+                wallet_contract`) is stored under in the policy contract: its
+                entry, apart from the agent's policy under the wallet's own key.
+
     OpenWalletContractSetupRequest:
       type: object
       additionalProperties: false
@@ -12414,10 +12554,12 @@ components:
         What the wallet contract is asked to do, named by `kind`. Every amount
         is a decimal string in the smallest unit: yoctoNEAR for NEAR, the
         token's own for a token. A token is named by its id inside NEAR
-        Intents, `nep141:<account>`. The policy judges an operation by its
-        kind, as it judges the same kind for any wallet; usage is counted
-        under `native` for a `transfer` (its `amount`) and a `call` (its
-        `deposit`), and under the token for the others.
+        Intents, `nep141:<account>`. The wallet contract's policy
+        (`policy_of: wallet_contract`) judges an operation by its kind, as a
+        policy judges the same kind for any wallet; usage is counted in its
+        own purse, never the agent's: under `native` for a `transfer` (its
+        `amount`) and a `call` (its `deposit`), and under the token for the
+        others.
       oneOf:
         - type: object
           title: transfer

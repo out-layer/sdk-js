@@ -3746,7 +3746,7 @@ export interface components {
              *     connection. No window applies on this path — long work belongs here.
              * @default false
              */
-            async: boolean;
+            async?: boolean;
             /**
              * @description Pin a specific published version instead of the active one.
              *     Refused with `invalid_version_key` (400) on a connector project:
@@ -3776,7 +3776,7 @@ export interface components {
              *     owner.
              * @default false
              */
-            use_bound_identity: boolean;
+            use_bound_identity?: boolean;
             /**
              * @description How the program's stdout comes back in `output`. `Json` parses it
              *     as JSON, and a run whose stdout is not JSON ends `failed` with
@@ -3787,7 +3787,7 @@ export interface components {
              * @default Json
              * @enum {string}
              */
-            response_format: "Json" | "Text" | "Bytes";
+            response_format?: "Json" | "Text" | "Bytes";
             /**
              * @description The stored secret this run reads: the row `account_id` stored for
              *     this project under `profile`, decrypted inside the TEE only if the
@@ -4477,7 +4477,7 @@ export interface components {
              * @default hos_lease
              * @enum {string}
              */
-            kind: "hos_lease" | "personal_account";
+            kind?: "hos_lease" | "personal_account";
             /** @description `hos_lease`: required; the account that authorized the lane, as reported at provisioning (informational — authorization is proven by the on-chain control set). `personal_account`: optional, and must equal `asset_account_id` — the owner IS the account. */
             owner_account_id?: string;
             /** @description `hos_lease` only (REQUIRED there, REJECTED for `personal_account`): wallet implementation version, read from the asset account's `hos_lease()`. Pins which request decoder applies; an unsupported value is rejected at binding time (terminal, do not retry). */
@@ -4828,7 +4828,7 @@ export interface components {
              * @description When `true`, the call returns immediately with `status=processing` and a `poll_url`; the withdrawal settles in the background and the caller polls `GET /wallet/v1/requests/{request_id}` for the terminal status. **Recommended for cross-chain withdrawals**, whose bridge can take longer than the synchronous response window. When `false` (default) the call blocks until the withdrawal settles. Auth, policy and validation errors are returned synchronously in both modes; in async mode only an execution failure surfaces as the request's `failed` status.
              * @default false
              */
-            async: boolean;
+            async?: boolean;
         };
         IntentsTransferRequest: {
             /** @description Recipient NEAR account id (named or 64-hex implicit). Credited inside `intents.near`; the account need not exist on-chain. */
@@ -5215,13 +5215,13 @@ export interface components {
              * @default intents
              * @enum {string}
              */
-            recipient_type: "intents" | "confidential_intents" | "destination_chain";
+            recipient_type?: "intents" | "confidential_intents" | "destination_chain";
             /**
              * @description Which of this wallet's balances funds the order — and is refunded the unfilled remainder. `intents`: the public intents balance. `confidential_intents`: the confidential balance; the order then pays out to the confidential balance too (`recipient_type` must be `confidential_intents` or omitted — anything else is `400`, mixed routing is not offered), needs the `confidential` capability as well as `limit_order`, and is reachable only where confidential intents are configured (`503` otherwise).
              * @default intents
              * @enum {string}
              */
-            deposit_type: "intents" | "confidential_intents";
+            deposit_type?: "intents" | "confidential_intents";
             /**
              * Format: date-time
              * @description When the order expires. Omitted → 7 days.
@@ -5502,7 +5502,7 @@ export interface components {
              * @default nep413
              * @enum {string}
              */
-            format: "nep413";
+            format?: "nep413";
         };
         SignMessageResponse: {
             account_id?: string;
@@ -5777,7 +5777,7 @@ export interface components {
              * @default utf8
              * @enum {string}
              */
-            encoding: "utf8" | "hex";
+            encoding?: "utf8" | "hex";
         };
         EvmSignTransactionRequest: {
             chain: components["schemas"]["Chain"];
@@ -5801,7 +5801,7 @@ export interface components {
              * @default utf8
              * @enum {string}
              */
-            encoding: "utf8" | "hex" | "base64";
+            encoding?: "utf8" | "hex" | "base64";
         };
         SolanaSignTransactionRequest: {
             chain: components["schemas"]["Chain"];

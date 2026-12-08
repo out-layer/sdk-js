@@ -27,12 +27,13 @@ Requires Node 18+ (uses native `fetch` and `crypto.randomUUID`). Works in the br
 import { OutlayerClient } from '@outlayer/sdk';
 
 // 1. Register an anonymous wallet. The API key is shown ONCE — save it.
-const { apiKey, walletId, handoffUrl } = await OutlayerClient.register();
-console.log('API key:', apiKey);
-console.log('Set up policy:', handoffUrl);
+const { api_key, handoff_url } = await OutlayerClient.register();
+if (!api_key) throw new Error('an anonymous registration answers its api_key');
+console.log('API key:', api_key);
+console.log('Set up policy:', handoff_url);
 
 // 2. Use the wallet
-const client = new OutlayerClient({ apiKey });
+const client = new OutlayerClient({ apiKey: api_key });
 
 const addr = await client.getAddress('near');
 console.log('NEAR address:', addr.address);
@@ -55,7 +56,7 @@ if (result.status === 'pending_approval') {
 }
 ```
 
-That's the whole flow. The wallet has no policy yet, so withdraws are unrestricted; visit `handoffUrl` in a browser to set spending limits, allowlists, and multisig.
+That's the whole flow. The wallet has no policy yet, so withdraws are unrestricted; visit `handoff_url` in a browser to set spending limits, allowlists, and multisig.
 
 ## What's in the SDK
 

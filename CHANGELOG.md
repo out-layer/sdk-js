@@ -96,6 +96,20 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
   seal of an agent's key, as an owner's page makes it. `openAgentKey` answers
   `null` for a seal that does not open and throws the runtime's own error
   when it cannot decrypt at all.
+- Type `PolicyOf` (`'agent' | 'wallet_contract'`): which of a wallet's
+  policies `policy.get`, `policy.open` and `policy.sign` act on.
+
+### Fixed
+
+- A request field the API gives a default is optional in the types:
+  `client.withdraw({ chain, to, amount })` and `withdrawDryRun` without
+  `async` type-check again, as do `confidentialWithdraw` without `async`,
+  `signMessage` without `format`, `evmSignMessage` without `encoding`,
+  `putBinding` without `kind` and `createLimitOrder` without `recipient_type`
+  or `deposit_type`. The types are generated with
+  `--default-non-nullable false`; no response type changes.
+- The README quickstart reads `api_key` and `handoff_url`, the fields
+  `register()` answers.
 
 ## [0.1.0-alpha.5] — 2026-12-01
 

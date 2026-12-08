@@ -67,6 +67,7 @@ export type {
   RequestStatusResponse,
   RequestListResponse,
   PolicyResponse,
+  PolicyOf,
   PolicyRules,
   ApprovalConfig,
   Capabilities,

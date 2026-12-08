@@ -43,9 +43,10 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
     answer whose token is not 32 bytes of lowercase hex. The sealed agent key is
     format `0x04`, 1233 bytes (`AGENT_KEY_SEALED_FORMAT`,
     `AGENT_KEY_SEALED_LEN`).
-  - `collectSetup` requires `walletId` (the agent's wallet id, as
-    `register()` returned it) and refuses a setup the API names for another
-    wallet. It returns `teeKeyHash` in place of `teePublicKey`, with
+  - `collectSetup` requires `walletId` (the agent's wallet id: `wallet_id`
+    of `GET /wallet/v1/address` under the wallet's own key, for the wallet
+    an owner created through `createExitLink` once the owner has finished
+    the link) and refuses a setup the API names for another wallet. It returns `teeKeyHash` in place of `teePublicKey`, with
     `sealedKeyDropped`, and refuses a setup whose sealed key was dropped. It
     drops nothing by itself: see `store` and `dropSealedKey` below.
   - `collectSetup` refuses an account that does not run one of
@@ -98,6 +99,21 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
   when it cannot decrypt at all.
 - Type `PolicyOf` (`'agent' | 'wallet_contract'`): which of a wallet's
   policies `policy.get`, `policy.open` and `policy.sign` act on.
+- `OUTLAYER_NETWORK`: a call that does not pass `network` takes it from this
+  environment variable (`mainnet` or `testnet`, as the `outlayer` CLI reads
+  it), and runs on mainnet when it is unset. An explicit `network` wins; any
+  other value, the empty string included, throws. It holds for
+  `OutlayerClient` and its static `register` and `createExitLink`,
+  `fetchWebhookKeys`, `createWebhookKeyCache`, `openSetup`, `collectSetup`,
+  `dropSealedKey` and `WalletContract`. Read from `process.env`; without
+  `process` (a browser) the default is mainnet. `resolveNetwork(network?)`
+  and `NETWORK_ENV` are exported.
+- `SetupKey.exportSecret()` and `SetupKey.importSecret(saved)`: the setup's
+  one-time key as text (`outlayer-setup-key-v1:` and 32 bytes in lowercase
+  hex, `SETUP_KEY_SECRET_PREFIX`), for an agent that does not live until its
+  owner has finished; `collectSetup` and `dropSealedKey` take the key made
+  again. `importSecret` throws `CustodyError` on any other text;
+  `exportSecret` throws once the key was destroyed.
 
 ### Fixed
 

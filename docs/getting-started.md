@@ -42,6 +42,19 @@ NEAR address: 9c3c9e101c1f4f5e9c4a1d7b9a8f3c20
 Set policy:   https://app.outlayer.ai/wallet?key=wk_2a8b...
 ```
 
+Every call above runs on mainnet. To develop on testnet, either pass
+`network: 'testnet'` to each call (`OutlayerClient.register({ network: 'testnet' })`,
+`new OutlayerClient({ apiKey, network: 'testnet' })`) or set it once for the
+process:
+
+```bash
+OUTLAYER_NETWORK=testnet node agent.js
+```
+
+A call that passes `network` uses it; one that does not takes
+`OUTLAYER_NETWORK` (`mainnet` or `testnet`, as the `outlayer` CLI reads it),
+and mainnet when it is unset. Any other value throws.
+
 The wallet is now active. It has no policy, so every operation it is asked for is permitted — a policy is what restricts it. Paying for calls is a separate question: claim the wallet's trial (`POST /trial-key`, ten connector calls in its first week) or create a funded payment key.
 
 ## 3. Set a policy (optional but strongly recommended)

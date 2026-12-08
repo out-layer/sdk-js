@@ -11,6 +11,28 @@ export const NETWORK_BASE_URLS: Record<Network, string> = {
 
 export const DEFAULT_BASE_URL = NETWORK_BASE_URLS.mainnet;
 
+/** The environment variable that names the network of a call that names none. */
+export const NETWORK_ENV = 'OUTLAYER_NETWORK';
+
+/**
+ * The network a call runs on: `network` when the call gives it, else
+ * `OUTLAYER_NETWORK` from the environment (`mainnet` or `testnet`, as the
+ * `outlayer` CLI reads it), else `mainnet`. Where there is no `process`
+ * (a browser), there is no environment and the default is `mainnet`. Throws
+ * when `OUTLAYER_NETWORK` is set to anything else, the empty string included.
+ */
+export function resolveNetwork(network?: Network): Network {
+  if (network !== undefined) return network;
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+    ?.env;
+  const value = env?.[NETWORK_ENV];
+  if (value === undefined) return 'mainnet';
+  if (value === 'mainnet' || value === 'testnet') return value;
+  throw new Error(
+    `${NETWORK_ENV} is ${JSON.stringify(value)}: it is 'mainnet' or 'testnet', or unset for mainnet`,
+  );
+}
+
 export type RetryConfig = {
   maxAttempts?: number;
   initialDelayMs?: number;
@@ -20,7 +42,8 @@ export type RetryConfig = {
 export type ClientOptions = {
   apiKey: string;
   /**
-   * NEAR network to target. Defaults to `mainnet`. NEAR Intents (cross-chain
+   * NEAR network to target. Without it, `OUTLAYER_NETWORK` from the
+   * environment, and `mainnet` when that is unset. NEAR Intents (cross-chain
    * swaps + gasless withdrawals) only work on mainnet — use testnet for the
    * register / policy / sign-message flow while developing.
    */
@@ -32,6 +55,7 @@ export type ClientOptions = {
 };
 
 export type UnauthenticatedOptions = {
+  /** Without it, `OUTLAYER_NETWORK` from the environment, else `mainnet`. */
   network?: Network;
   baseUrl?: string;
   fetch?: typeof fetch;
@@ -39,8 +63,7 @@ export type UnauthenticatedOptions = {
 
 function resolveBaseUrl(opts: { network?: Network; baseUrl?: string }): string {
   if (opts.baseUrl) return opts.baseUrl;
-  if (opts.network) return NETWORK_BASE_URLS[opts.network];
-  return DEFAULT_BASE_URL;
+  return NETWORK_BASE_URLS[resolveNetwork(opts.network)];
 }
 
 export const DEFAULT_RETRY: Required<RetryConfig> = {

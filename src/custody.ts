@@ -79,7 +79,13 @@ export {
   recipientKeyHash,
   sealAgentKey,
 } from './custody/agentSeal.js';
-export { SetupKey, collectSetup, dropSealedKey, openSetup } from './custody/setup.js';
+export {
+  SETUP_KEY_SECRET_PREFIX,
+  SetupKey,
+  collectSetup,
+  dropSealedKey,
+  openSetup,
+} from './custody/setup.js';
 export { NEP413_TAG, nep413Hash, verifyNep413 } from './custody/nep413.js';
 export type { Nep413Request } from './custody/nep413.js';
 export {

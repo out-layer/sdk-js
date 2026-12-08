@@ -149,8 +149,9 @@ function header(headers: WebhookHeaders, name: string): string | null {
 
 /**
  * The keys webhooks of a network are verified under, from
- * `GET /wallet/v1/webhook-keys`. No API key is needed. `network` is `mainnet`
- * when omitted: a testnet webhook is signed with the testnet key. Throws when
+ * `GET /wallet/v1/webhook-keys`. No API key is needed. Without `network`,
+ * `OUTLAYER_NETWORK` from the environment, else `mainnet`: a testnet webhook
+ * is signed with the testnet key. Throws when
  * the answer is not a list of keys, each whole; `signal` ends the read early.
  */
 export async function fetchWebhookKeys(

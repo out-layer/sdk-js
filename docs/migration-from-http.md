@@ -18,7 +18,7 @@ const { api_key, wallet_id, near_account_id } = await res.json();
 **After:**
 
 ```ts
-const { apiKey, walletId, nearAccountId } = await OutlayerClient.register();
+const { api_key, wallet_id, near_account_id } = await OutlayerClient.register();
 ```
 
 ## Address

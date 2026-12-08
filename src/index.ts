@@ -122,7 +122,7 @@ export * as inbox from './inbox.js';
 
 export { APPROVAL_WINDOW_SECS, VOTE_CLOCK_MARGIN_SECS, approvalVoteText } from './vote.js';
 export type { VoteSubject } from './vote.js';
-export { NETWORK_BASE_URLS } from './http.js';
+export { NETWORK_BASE_URLS, NETWORK_ENV, resolveNetwork } from './http.js';
 
 export { SEALED_FORMAT, getEncryptionPubkey, sealTo } from './seal.js';
 export type { EncryptionKeyOf } from './seal.js';

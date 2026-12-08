@@ -11,6 +11,7 @@ import {
   type Operation,
   type OperationState,
   type RequestMessage,
+  SETUP_KEY_SECRET_PREFIX,
   SetupKey,
   WALLET_CONTRACT_CODE_HASH_HEX,
   WalletContract,
@@ -1536,6 +1537,57 @@ describe('a setup', () => {
     // the drop alone, with no key at hand, as an agent that restarted makes it
     await dropSealedKey(four.options);
     expect(four.calls).toEqual(['collected', 'collected']);
+
+    // a one-time key saved as text and made again in a later run collects the same
+    const five = await stand(dropped);
+    const saved = five.setup.exportSecret();
+    expect(saved).toMatch(new RegExp(`^${SETUP_KEY_SECRET_PREFIX}[0-9a-f]{64}$`));
+    five.setup.destroy();
+    expect(() => five.setup.exportSecret()).toThrow(/was destroyed/);
+    const restored = SetupKey.importSecret(saved);
+    expect(restored).not.toBe(five.setup);
+    expect(restored.publicKey).toBe(five.setup.publicKey);
+    expect(restored.hash).toBe(five.setup.hash);
+    expect(restored.exportSecret()).toBe(saved);
+    const fiveSeeds: string[] = [];
+    const kept5 = await collectSetup(
+      { ...five.options, store: (stored) => void fiveSeeds.push(toHex(stored.seed)) },
+      restored,
+    );
+    expect(fiveSeeds).toEqual([NEP413.agent_seed]);
+    expect(kept5?.key.publicKey).toBe(AGENT);
+    expect(kept5?.sealedKeyDropped).toBe(true);
+    expect(five.calls).toEqual(['collected']);
+    await expect(restored.open(five.sealed_agent_key, walletId)).rejects.toThrow(/was destroyed/);
+  });
+
+  it('makes a saved one-time key again only from the text it wrote', async () => {
+    const setup = SetupKey.generate();
+    const saved = setup.exportSecret();
+    const hex = saved.slice(SETUP_KEY_SECRET_PREFIX.length);
+    for (const wrong of [
+      '',
+      hex, // without the prefix
+      saved.slice(0, -1), // truncated
+      saved.slice(0, -2),
+      `${saved}0`,
+      `${saved}\n`,
+      saved.toUpperCase(),
+      SETUP_KEY_SECRET_PREFIX + hex.toUpperCase(),
+      `outlayer-setup-key-v2:${hex}`,
+      `${SETUP_KEY_SECRET_PREFIX}${'g'.repeat(64)}`,
+      undefined as unknown as string,
+      setup.publicKey,
+    ]) {
+      expect(() => SetupKey.importSecret(wrong), JSON.stringify(wrong)).toThrow(CustodyError);
+      expect(() => SetupKey.importSecret(wrong)).toThrow(/not a saved one-time key of a setup/);
+    }
+    // another key's text makes another key, whose seal does not open
+    const sealed = await sealedFor(setup.publicKey);
+    const other = SetupKey.importSecret(SetupKey.generate().exportSecret());
+    expect(other.hash).not.toBe(setup.hash);
+    await expect(other.open(sealed, walletId)).rejects.toThrow(/does not open/);
+    await expect(SetupKey.importSecret(saved).open(sealed, walletId)).resolves.toBeDefined();
   });
 
   it("takes no signature that is not the owner's over this wallet's message", async () => {

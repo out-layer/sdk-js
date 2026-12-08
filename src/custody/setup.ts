@@ -14,14 +14,22 @@
  * holds that pair of hashes.
  */
 
-import { NETWORK_BASE_URLS, type Network } from '../http.js';
+import { NETWORK_BASE_URLS, type Network, resolveNetwork } from '../http.js';
 import {
   AGENT_KEY_SEALED_LEN,
   openAgentKey,
   recipientKeyHash,
   recipientKeyPair,
 } from './agentSeal.js';
-import { INSPECT, base58Bytes, base58Encode, base64Bytes, base64Encode, toHex } from './bytes.js';
+import {
+  INSPECT,
+  base58Bytes,
+  base58Encode,
+  base64Bytes,
+  base64Encode,
+  hexBytes,
+  toHex,
+} from './bytes.js';
 import { WALLET_CONTRACT_CODE_HASH_HEX, deterministicAccount } from './deterministic.js';
 import { CustodyError } from './errors.js';
 import { AgentKey, agentKeyRequest, agentKeySeed } from './keys.js';
@@ -37,12 +45,16 @@ export interface OwnerSignature {
   publicKey: string;
 }
 
+/** What {@link SetupKey.exportSecret} writes ahead of the secret's hex. */
+export const SETUP_KEY_SECRET_PREFIX = 'outlayer-setup-key-v1:';
+
 /**
  * The agent's one-time X-Wing key of a setup. The owner's page seals the
- * owner's signature to it; only this object opens what was sealed. The
- * secret is in a field no property listing, `JSON.stringify` or
- * `console.log` reaches. {@link SetupKey.destroy} it once the agent's key is
- * stored.
+ * owner's signature to it; only this key opens what was sealed. The secret is
+ * in a field no property listing, `JSON.stringify` or `console.log` reaches;
+ * {@link SetupKey.exportSecret} is the one way out, for an agent that does not
+ * live until its owner finishes. {@link SetupKey.destroy} it once the agent's
+ * key is stored.
  */
 export class SetupKey {
   /** The public key, 1216 bytes in base64: what a setup is opened with. */
@@ -61,6 +73,41 @@ export class SetupKey {
 
   static generate(): SetupKey {
     return new SetupKey(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+  }
+
+  /**
+   * The secret, as text to keep until the setup is collected:
+   * `outlayer-setup-key-v1:` and 32 bytes in lowercase hex. Whoever reads it
+   * opens what the owner's page sealed to this key, which is the owner's
+   * signature the agent's key comes from: keep it as the agent's seed is
+   * kept (a file of mode 600, outside any repository, never in a log), and
+   * delete it once {@link collectSetup} returned and the seed is stored. It
+   * opens this one setup only, and nothing once the setup was collected or
+   * has expired. Throws once the key was destroyed.
+   */
+  exportSecret(): string {
+    if (!this.#secret) {
+      throw new CustodyError('this one-time key was destroyed: there is nothing to export');
+    }
+    return SETUP_KEY_SECRET_PREFIX + toHex(this.#secret);
+  }
+
+  /**
+   * The key {@link SetupKey.exportSecret} wrote, made again: what
+   * {@link collectSetup} and {@link dropSealedKey} take. Its `hash` is the
+   * `to` of the setup's link. Throws on any other text.
+   */
+  static importSecret(saved: string): SetupKey {
+    const hex =
+      typeof saved === 'string' && saved.startsWith(SETUP_KEY_SECRET_PREFIX)
+        ? saved.slice(SETUP_KEY_SECRET_PREFIX.length)
+        : null;
+    if (hex === null || !/^[0-9a-f]{64}$/.test(hex)) {
+      throw new CustodyError(
+        `this is not a saved one-time key of a setup: \`${SETUP_KEY_SECRET_PREFIX}\` and 32 bytes in lowercase hex, as exportSecret() wrote it`,
+      );
+    }
+    return new SetupKey(hexBytes(hex) as Uint8Array);
   }
 
   /** The public parts: what `JSON.stringify` writes of a key. */
@@ -115,13 +162,17 @@ export interface OpenedSetup {
   url: string;
   token: string;
   expiresAt: string;
+  /** The one-time key the owner's signature is sealed to: kept, or saved with `exportSecret()`, until collected. */
   key: SetupKey;
 }
 
 interface SetupOptions {
   /** The wallet's API key (`wk_…`). */
   apiKey: string;
-  /** `mainnet` by default: the API, the keystore DAO and the RPC below follow it. */
+  /**
+   * The API, the keystore DAO and the RPC below follow it. Without it,
+   * `OUTLAYER_NETWORK` from the environment, and `mainnet` when that is unset.
+   */
   network?: Network;
   /** The network's API (`https://api.outlayer.ai` on mainnet) by default. */
   baseUrl?: string;
@@ -153,9 +204,13 @@ interface CollectOptions extends SetupOptions {
    */
   owner: string;
   /**
-   * The agent's OutLayer wallet id, as `GET /wallet/v1/address` answers it under its own key, never from
-   * an answer about the setup: the setup, the owner's signature and the TEE's
-   * key are taken only for this wallet.
+   * The agent's OutLayer wallet id: `wallet_id` of `GET /wallet/v1/address`
+   * (`client.getAddress('near')`) under the wallet's own key. For the wallet
+   * an owner created through `OutlayerClient.createExitLink()`, that key
+   * is the link's `api_key`, and the address answers once the owner has
+   * finished the link (401 before). Never from an answer about the setup: the
+   * setup, the owner's signature and the TEE's key are taken only for this
+   * wallet.
    */
   walletId: string;
   /**
@@ -204,7 +259,7 @@ async function setupCall(
   path = '/wallet/v1/contract/setup',
 ): Promise<Record<string, unknown>> {
   const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-  const baseUrl = (options.baseUrl ?? NETWORK_BASE_URLS[options.network ?? 'mainnet']).replace(
+  const baseUrl = (options.baseUrl ?? NETWORK_BASE_URLS[resolveNetwork(options.network)]).replace(
     /\/+$/,
     '',
   );
@@ -229,8 +284,10 @@ async function setupCall(
 
 /**
  * Open the setup of a wallet contract for the wallet of `apiKey`. Give `url`
- * to the wallet's owner; keep `key` in memory until {@link collectSetup}
- * returns the agent's key. Opening again replaces the setup.
+ * to the wallet's owner; keep `key` until {@link collectSetup} returns the
+ * agent's key: in memory, or, for an agent that does not live that long,
+ * saved with `key.exportSecret()` and made again with
+ * {@link SetupKey.importSecret}. Opening again replaces the setup.
  */
 export async function openSetup(options: SetupOptions): Promise<OpenedSetup> {
   const key = SetupKey.generate();
@@ -324,7 +381,7 @@ export async function collectSetup(
       "the setup was collected and its sealed key is gone: the agent's key is the seed stored then, or the agent opens a new setup for its owner",
     );
   }
-  const network = options.network ?? 'mainnet';
+  const network = resolveNetwork(options.network);
   const chain = {
     rpcUrl: options.rpcUrl ?? NEAR_RPC_URLS[network],
     ...(options.fetch ? { fetch: options.fetch } : {}),

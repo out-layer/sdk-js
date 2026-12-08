@@ -194,25 +194,39 @@ transaction and its gas per move, and a signature made on the agent's side.
 
 ### Setting it up
 
-For a wallet with an owner. The agent opens a setup and hands its owner a
-link; the owner installs the wallet contract on the page behind it and leaves
-the agent its key.
+For a wallet with an owner: the wallet an owner created through an exit
+link. The agent asks for the link, the owner finishes it on
+`https://app.outlayer.ai/exit?link=<link>`, and the wallet answers to the
+link's `api_key` from then on:
+
+```ts
+import { OutlayerClient } from '@outlayer/sdk';
+
+const { api_key, link } = await OutlayerClient.createExitLink();
+// Give https://app.outlayer.ai/exit?link=<link> to the owner; save api_key.
+const wallet = new OutlayerClient({ apiKey: api_key });
+// 401 until the owner has finished the link; then the wallet's id
+const { wallet_id: walletId } = await wallet.getAddress('near');
+```
+
+The agent then opens a setup and hands its owner a link; the owner installs
+the wallet contract on the page behind it and leaves the agent its key.
 
 ```ts
 import { collectSetup, dropSealedKey, openSetup } from '@outlayer/sdk';
 
 const options = {
-  apiKey: process.env.OUTLAYER_API_KEY!,
+  apiKey: api_key,
   // the wallet's owner account, from the agent's operator or configuration:
   // never from an API answer
   owner: 'alice.near',
-  // the agent's wallet id, as register() returned it: never from an API
-  // answer about the setup
+  // the agent's wallet id, from GET /wallet/v1/address under the wallet's own
+  // key (above): never from an API answer about the setup
   walletId,
-  // network: 'testnet',
+  // network: 'testnet', // or OUTLAYER_NETWORK=testnet in the environment
 };
 const setup = await openSetup(options);
-// Give setup.url to the wallet's owner. Keep setup.key in memory.
+// Give setup.url to the wallet's owner. Keep setup.key in memory, or save it (below).
 
 const collected = await collectSetup(options, setup.key);
 // null while the owner has not finished; then:
@@ -222,12 +236,42 @@ const collected = await collectSetup(options, setup.key);
 // teeKeyHash beside the account: WalletContract needs both.
 ```
 
+An agent that does not live until its owner has finished saves the one-time
+key and makes it again to collect:
+
+```ts
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { SetupKey, collectSetup } from '@outlayer/sdk';
+
+// after openSetup: `outlayer-setup-key-v1:` and 32 bytes in hex
+await writeFile(setupKeyPath, setup.key.exportSecret(), { mode: 0o600 });
+
+// in a later run
+const key = SetupKey.importSecret(await readFile(setupKeyPath, 'utf8'));
+const collected = await collectSetup(
+  {
+    ...options,
+    store: async ({ account, seed, teeKeyHash }) => saveAgentKey(account, seed, teeKeyHash),
+  },
+  key,
+);
+// null while the owner has not finished: keep the file and try again later.
+// Once collected, the seed is stored and the file has served its purpose:
+if (collected) await rm(setupKeyPath);
+```
+
+The saved key opens the owner's signature the agent's key comes from: keep it
+as the seed is kept (a file of mode 600, outside any repository, out of
+logs), and delete it after the collect. It opens this one setup only, and
+nothing once the setup was collected or has expired. `importSecret` refuses
+any text `exportSecret` did not write, a truncated one included.
+
 `seed` is the agent's secret, raw: whoever reads those 32 bytes holds the
 agent's key. Store it where the agent keeps its secrets, outside OutLayer,
 keep it out of logs, and make the key again with `AgentKey.fromSeed(seed)`.
 An `AgentKey` and a `SetupKey` keep their secrets in private fields:
 `JSON.stringify`, `console.log` and a property listing show their public
-parts only. The key comes from one signature of the owner's own key, so the
+parts only; `exportSecret()` is the one way a `SetupKey`'s secret leaves it. The key comes from one signature of the owner's own key, so the
 owner can derive it again.
 
 The API keeps the sealed key until the agent says it stored its own, and
@@ -337,7 +381,8 @@ const contract = new WalletContract({
   account: 'trader.alice.near', // the wallet contract's account
   key,
   teeKeyHash, // the enclave's half is held to it
-  // network: 'testnet', // the API of the network; `baseUrl` overrides it
+  // network: 'testnet', // the API of the network (else OUTLAYER_NETWORK, else
+  //                     // mainnet); `baseUrl` overrides it
 });
 
 const op = { kind: 'transfer', to: 'bob.near', amount: '1000000000000000000000000' } as const;
@@ -642,7 +687,7 @@ Reusing the same key does not re-execute, and does not return the stored result 
 ```ts
 const client = new OutlayerClient({
   apiKey: process.env.OUTLAYER_API_KEY!,
-  network: 'mainnet',                           // default; or 'testnet'
+  network: 'mainnet',                           // or 'testnet'; see below for the default
   baseUrl: 'https://api.outlayer.ai', // optional, overrides network
   fetch: customFetch,                           // optional, for SSR/proxies
   retry: {
@@ -656,6 +701,29 @@ const client = new OutlayerClient({
 ### Testnet vs mainnet
 
 `network: 'testnet'` targets `https://testnet-api.outlayer.ai`. Useful for development without spending real funds.
+
+A call that does not pass `network` takes it from the environment variable
+`OUTLAYER_NETWORK` (`mainnet` or `testnet`, the same variable the `outlayer`
+CLI reads), and runs on mainnet when it is unset. This holds for every call
+that takes `network`: `new OutlayerClient`, the static `register` and
+`createExitLink`, `fetchWebhookKeys`, `createWebhookKeyCache`, `openSetup`,
+`collectSetup`, `dropSealedKey` and `WalletContract` (whose network also
+chooses the keystore DAO and the NEAR RPC of a setup). The order is:
+
+1. `network` passed to the call;
+2. `OUTLAYER_NETWORK`;
+3. `mainnet`.
+
+A `baseUrl` still overrides the API's URL. Any other value of
+`OUTLAYER_NETWORK`, the empty string included, throws on the call that would
+read it. The variable is read from `process.env` on each call that resolves a
+network; where there is no `process` (a browser) the default is `mainnet`.
+`resolveNetwork(network?)` answers the same resolution, e.g. for
+`NETWORK_BASE_URLS[resolveNetwork()]` as the inbox's `baseUrl`.
+
+```bash
+OUTLAYER_NETWORK=testnet node agent.js   # every call without `network` goes to testnet
+```
 
 **Important**: NEAR Intents (cross-chain swaps and gasless withdrawals) only work on mainnet. On testnet you can still:
 - register a wallet, derive addresses

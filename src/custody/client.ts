@@ -3,7 +3,7 @@
  * what the enclave prepared, sign the agent's half last, relay.
  */
 
-import { NETWORK_BASE_URLS, type Network } from '../http.js';
+import { NETWORK_BASE_URLS, type Network, resolveNetwork } from '../http.js';
 import { toHex } from './bytes.js';
 import { CustodyError } from './errors.js';
 import { type AgentKey, type Half, verifyTeeHalf } from './keys.js';
@@ -52,7 +52,10 @@ export interface WalletContractOptions {
   /** The wallet contract's account: who the agent is. */
   account: string;
   key: AgentKey;
-  /** The network the wallet contract is on: `mainnet` by default. */
+  /**
+   * The network the wallet contract is on. Without it, `OUTLAYER_NETWORK`
+   * from the environment, and `mainnet` when that is unset.
+   */
   network?: Network;
   /** The network's API (`https://api.outlayer.ai` on mainnet) by default. */
   baseUrl?: string;
@@ -101,7 +104,7 @@ export class WalletContract {
         "`teeKeyHash` is the hash of the agent's own key: a wallet contract's pair is two keys",
       );
     }
-    this.network = options.network ?? 'mainnet';
+    this.network = resolveNetwork(options.network);
     this.baseUrl = (options.baseUrl ?? NETWORK_BASE_URLS[this.network]).replace(/\/+$/, '');
     this.fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   }

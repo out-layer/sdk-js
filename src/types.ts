@@ -11370,7 +11370,10 @@ export interface operations {
             };
             /**
              * @description The call did not finish inside the synchronous window and has been
-             *     settled as failed. Terminal — send it as `async` and poll instead.
+             *     settled as failed: charged its compute budget if a worker had
+             *     started it, nothing if none had, never the operation's fee, and any
+             *     attached deposit returned. `error` says which of the two it was.
+             *     Terminal — send long work as `async` and poll instead.
              */
             408: {
                 headers: {

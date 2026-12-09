@@ -2302,9 +2302,10 @@ export interface paths {
          * @description The pending approvals of the wallet the `wk_` key (`Authorization:
          *     Bearer`) belongs to — the agent's own view of what waits on it. Answers
          *     `{"approvals": [...]}` with only the approvals still `pending` and not
-         *     expired (an approval lives 24 hours). A key lists its own wallet only;
-         *     the owner sees one wallet's queue, by its key, inside an owner's
-         *     session (`GET /wallet/v1/pending_approvals_by_pubkey`).
+         *     expired (an approval lives 24 hours), of both of the wallet's
+         *     policies: each row's `policy_of` says which decides it. A key lists its
+         *     own wallet only; the owner sees one policy's queue, by its key, inside
+         *     an owner's session (`GET /wallet/v1/pending_approvals_by_pubkey`).
          */
         get: operations["listPendingApprovals"];
         put?: never;
@@ -2324,11 +2325,17 @@ export interface paths {
         };
         /**
          * What waits for approval on one wallet, for its owner
-         * @description The pending approvals of the wallet `near_pubkey`, for the dashboard's
-         *     bell and inbox. Told inside an owner's session (`POST /inbox/session`)
-         *     and to the wallet's owner only: the session's account is the owner of
-         *     the wallet's policy on the contract. The answer carries each operation
-         *     whole (`op`, `op_canonical`), so nobody else is given it.
+         * @description The pending approvals decided under the policy `near_pubkey` names,
+         *     for the dashboard's bell and inbox. The key is a policy entry's: the
+         *     wallet's own key for the agent's policy, or the key of its wallet
+         *     contract's policy (`contract_policy_pubkey`), and the list holds that
+         *     policy's approvals only — an operation of the wallet contract and a
+         *     change of its policy under the contract policy's key, everything else
+         *     under the wallet's own. Each row names the key again (`wallet_pubkey`,
+         *     the one its vote text carries) and the policy (`policy_of`). Told
+         *     inside an owner's session (`POST /inbox/session`) and to the owner of
+         *     that policy entry on the contract only. The answer carries each
+         *     operation whole (`op`, `op_canonical`), so nobody else is given it.
          */
         get: operations["listPendingApprovalsOfWallet"];
         put?: never;
@@ -6021,11 +6028,41 @@ export interface components {
         InvalidateCacheRequest: {
             wallet_id: string;
         };
+        /** @description One approval in the owner's list (`pending_approvals_by_pubkey`), decided under the policy entry the list was asked by. */
+        OwnerPendingApproval: {
+            /** Format: uuid */
+            id: string;
+            request_type: components["schemas"]["RequestType"];
+            required_approvals: number;
+            approved_count: number;
+            /** Format: date-time */
+            expires_at: string;
+            /** @description `expires_at` in whole unix seconds: the end the vote text names. */
+            valid_until: number;
+            /** @description Approvers sign `approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`. */
+            request_hash: string;
+            /** @description The key the list was asked by, the one the vote text names. */
+            wallet_pubkey: string;
+            policy_of: components["schemas"]["PolicyOf"];
+            /** Format: date-time */
+            created_at: string;
+            request_data: {
+                [key: string]: unknown;
+            };
+            /** @description The canonical op, parsed from `op_canonical`, to render. */
+            op: {
+                [key: string]: unknown;
+            } | null;
+            /** @description The exact bytes `request_hash` is the sha256 of: an approver hashes this string and shows its parse. */
+            op_canonical: string | null;
+        };
         PendingApproval: {
             /** Format: uuid */
             approval_id: string;
             /** Format: uuid */
             request_id?: string | null;
+            /** @description Which of the wallet's policies decides the approval. Its votes name that policy's key: the `wallet_pubkey` that `GET /wallet/v1/policy?of=` answers for it. */
+            policy_of: components["schemas"]["PolicyOf"];
             type: components["schemas"]["RequestType"];
             request_data: {
                 [key: string]: unknown;
@@ -10422,7 +10459,7 @@ export interface operations {
     listPendingApprovalsOfWallet: {
         parameters: {
             query: {
-                /** @description The wallet's public key, as `get_wallet_policies_by_owner` lists it. */
+                /** @description A policy entry's public key, as `get_wallet_policies_by_owner` lists it. */
                 near_pubkey: string;
             };
             header?: never;
@@ -10439,7 +10476,9 @@ export interface operations {
                 content: {
                     "application/json": {
                         near_pubkey: string;
-                        pending_approvals: components["schemas"]["PendingApproval"][];
+                        /** @description The policy the key names; absent when the key is of no wallet here. */
+                        policy_of?: components["schemas"]["PolicyOf"];
+                        pending_approvals: components["schemas"]["OwnerPendingApproval"][];
                     };
                 };
             };
@@ -10452,7 +10491,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The session's account does not own the wallet (`not_wallet_owner`) */
+            /** @description The session's account does not own that policy entry (`not_wallet_owner`) */
             403: {
                 headers: {
                     [name: string]: unknown;

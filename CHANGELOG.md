@@ -2,7 +2,7 @@
 
 All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0-alpha.6] — 2026-12-09
 
 ### Changed
 
@@ -114,6 +114,10 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
   owner has finished; `collectSetup` and `dropSealedKey` take the key made
   again. `importSecret` throws `CustodyError` on any other text;
   `exportSecret` throws once the key was destroyed.
+- Types from the API spec: a pending approval names the policy that decides
+  it (`policy_of`); the owner's list (`pending_approvals_by_pubkey`) is one
+  policy entry's, its rows are `OwnerPendingApproval` and carry
+  `wallet_pubkey`; `/call` takes `response_format` (`Json`, `Text`, `Bytes`).
 
 ### Fixed
 

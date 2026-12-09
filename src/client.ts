@@ -27,6 +27,10 @@ export type RegisterResponse = Schemas['RegisterResponse'];
 export type AddressResponse = Schemas['AddressResponse'];
 export type BalanceResponse = Schemas['BalanceResponse'];
 export type TokensResponse = Schemas['TokensResponse'];
+/** The enclave's key of a wallet's wallet contract (`GET /wallet/v1/contract/key`). */
+export type WalletContractKeyResponse = Schemas['WalletContractKeyResponse'];
+/** The account that is a wallet's wallet contract, the agent's key and its hash read from the chain. */
+export type WalletContractResponse = Schemas['WalletContractResponse'];
 export type PutBindingRequest = Schemas['PutBindingRequest'];
 export type BindingResponse = Schemas['BindingResponse'];
 export type DeleteBindingResponse = Schemas['DeleteBindingResponse'];
@@ -103,11 +107,13 @@ export type RequestStatusResponse = Schemas['RequestStatusResponse'];
 export type RequestListResponse = Schemas['RequestListResponse'];
 
 export type PolicyResponse = Schemas['PolicyResponse'];
+export type PolicyOf = Schemas['PolicyOf'];
 export type PolicyRules = Schemas['PolicyRules'];
 export type ApprovalConfig = Schemas['ApprovalConfig'];
 export type Capabilities = Schemas['Capabilities'];
 export type EncryptPolicyRequest = Schemas['EncryptPolicyRequest'];
 export type EncryptPolicyResponse = Schemas['EncryptPolicyResponse'];
+export type OpenPolicyResponse = Schemas['OpenPolicyResponse'];
 export type SignPolicyResponse = Schemas['SignPolicyResponse'];
 export type SignedPolicy = Schemas['SignedPolicy'];
 export type PolicyUpdatePending = Schemas['PolicyUpdatePending'];
@@ -175,12 +181,47 @@ export class PolicyAPI {
     private readonly retry: Required<RetryConfig>,
   ) {}
 
-  get(): Promise<PolicyResponse> {
-    return runWithRetry(() => this.client.GET('/wallet/v1/policy'), this.retry);
+  /**
+   * One of the wallet's policies: `agent` (the default), or `wallet_contract`
+   * for a wallet that has a wallet contract — each is its own entry on chain,
+   * under its own key (`wallet_pubkey`), with its own usage.
+   */
+  get(policyOf: PolicyOf = 'agent'): Promise<PolicyResponse> {
+    return runWithRetry(
+      () => this.client.GET('/wallet/v1/policy', { params: { query: { of: policyOf } } }),
+      this.retry,
+    );
   }
 
+  /**
+   * Encrypt a policy for `store_wallet_policy`.
+   *
+   * The caller cannot decrypt `encrypted_base64`, so the answer carries what
+   * holds it to a plaintext: `policy_json` and the keystore's statement over
+   * the two. Before the ciphertext is signed into a transaction, pass the
+   * answer to `verifyPolicyStatement` with your own wallet key, DAO and RPC,
+   * and read the text it returns to see that it is the policy you asked for.
+   * The API passes the statement through and checks none of it. Its
+   * `wallet_pubkey` is the key of the policy named by `policy_of`.
+   */
   encrypt(body: EncryptPolicyRequest): Promise<EncryptPolicyResponse> {
     return runWithRetry(() => this.client.POST('/wallet/v1/encrypt-policy', { body }), this.retry);
+  }
+
+  /**
+   * The plaintext of a policy's ciphertext, with the keystore's statement
+   * over the two. To read a stored policy without trusting the API, take
+   * `encryptedData` from your own `get_wallet_policy` view call on the
+   * contract and pass the answer to `verifyPolicyStatement`.
+   */
+  open(encryptedData: string, policyOf: PolicyOf = 'agent'): Promise<OpenPolicyResponse> {
+    return runWithRetry(
+      () =>
+        this.client.POST('/wallet/v1/open-policy', {
+          body: { encrypted_data: encryptedData, policy_of: policyOf },
+        }),
+      this.retry,
+    );
   }
 
   /**
@@ -191,21 +232,64 @@ export class PolicyAPI {
    * other. Sending the result from anywhere else is refused on chain, which is
    * what stops a signature read off the chain being filed again by a stranger.
    *
-   * The answer is either a `SignedPolicy` — pass its `version` and `locked`
-   * to `store_wallet_policy` exactly as answered, both are inside the
-   * signature — or, when the policy on chain is locked (`approval.locked`),
-   * a `PolicyUpdatePending` (`status: 'pending_approval'`): the current
-   * policy's approvers vote on `approval_id`, and once the threshold is met
-   * the signature is on `requests.get(request_id)` (`result`).
+   * `unfreeze` asks the write to lift the contract's freeze too. While the
+   * policy is locked it is the way a frozen wallet is unfrozen: the
+   * approvers vote on it with the rest of the change, and the lock stays.
+   *
+   * The answer is either a `SignedPolicy` — pass its `version`, `locked`,
+   * `unfreeze` and `valid_until` to `store_wallet_policy` exactly as
+   * answered, all four are inside the signature — or, when the policy on
+   * chain is locked (`approval.locked`), a `PolicyUpdatePending`
+   * (`status: 'pending_approval'`): the current policy's approvers vote on
+   * `approval_id`, and once the threshold is met the signature is on
+   * `requests.get(request_id)` (`result`), with the same four fields.
+   *
+   * `policyOf` names the policy the ciphertext is of (`agent` by default):
+   * a ciphertext of one does not sign as the other.
    */
-  sign(encryptedData: string, caller: string): Promise<SignPolicyResponse> {
-    return runWithRetry(
+  async sign(
+    encryptedData: string,
+    caller: string,
+    options: { unfreeze?: boolean; policyOf?: PolicyOf } = {},
+  ): Promise<SignPolicyResponse> {
+    const unfreeze = options.unfreeze ?? false;
+    const policyOf = options.policyOf ?? 'agent';
+    const answer = await runWithRetry(
       () =>
         this.client.POST('/wallet/v1/sign-policy', {
-          body: { encrypted_data: encryptedData, caller },
+          body: { encrypted_data: encryptedData, caller, unfreeze, policy_of: policyOf },
         }),
       this.retry,
     );
+    // The answer's unfreeze is signed and goes to the contract as answered: one
+    // other than asked would lift, or keep, a freeze nobody asked about.
+    // A held write says so in `status` and carries no signature; a signed one has no `status`.
+    const shape = answer as {
+      status?: unknown;
+      signature_hex?: unknown;
+      unfreeze?: unknown;
+      request_data?: unknown;
+    };
+    const held = shape.status === 'pending_approval';
+    if (held ? shape.signature_hex !== undefined : shape.status !== undefined) {
+      throw new Error(
+        'sign-policy answered neither a signed write nor one held for approval: do not store this write',
+      );
+    }
+    const answered = held
+      ? (shape.request_data as { unfreeze?: unknown } | undefined)?.unfreeze
+      : shape.unfreeze;
+    if (answered !== unfreeze) {
+      throw new Error(
+        `sign-policy answered unfreeze ${String(answered)}, but ${String(unfreeze)} was asked: do not store this write`,
+      );
+    }
+    // A signature over the other policy's key would store this text there.
+    const of = (answer as { policy_of?: unknown }).policy_of;
+    if (of !== policyOf) {
+      throw new Error(`sign-policy answered the ${String(of)} policy, but ${policyOf} was asked: do not store this write`);
+    }
+    return answer;
   }
 
   invalidateCache(walletId: string): Promise<void> {
@@ -228,8 +312,8 @@ export class ApprovalsAPI {
 
   /**
    * Fetch one pending approval's detail (public, read-only). Returns the
-   * `wallet_pubkey` + `request_hash` an approver must bind into the NEP-413
-   * vote message (`approve:{id}:{wallet_pubkey}:{request_hash}`), and the
+   * `wallet_pubkey`, `request_hash` and `valid_until` an approver must bind into
+   * the NEP-413 vote message (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`), and the
    * canonical `op` to render. Use before {@link approve} to build the signature.
    */
   detail(approvalId: string): Promise<ApprovalDetail> {
@@ -385,6 +469,48 @@ export class OutlayerClient {
 
   listTokens(): Promise<TokensResponse> {
     return runWithRetry(() => this.client.GET('/wallet/v1/tokens'), this.retry);
+  }
+
+  // ------- On-chain custody: the wallet's wallet contract -------
+
+  /**
+   * The hash of the enclave's ML-DSA-65 public key of this wallet's wallet
+   * contract, in hex: the second half of the pair of key hashes the wallet
+   * contract's `w_init` takes (the first is the hash of the agent's own
+   * public key, `AgentKey.keyHash`). For a wallet with an owner; any other
+   * wallet is refused with `400`. The answer carries the keystore's signed
+   * statement of the hash: hold it to `verifyTeeKey` before it is used.
+   */
+  getWalletContractKey(): Promise<WalletContractKeyResponse> {
+    return runWithRetry(() => this.client.GET('/wallet/v1/contract/key'), this.retry);
+  }
+
+  /**
+   * Name the account that is this wallet's wallet contract, with the agent's
+   * public key (`AgentKey.publicKey`). The account's pair of key hashes is
+   * read from the chain: its first half has to be the hash of that key, and
+   * its second half the hash {@link getWalletContractKey} returns. An account
+   * set up for another wallet or another agent key is refused with `400`.
+   * Naming the account again reads its pair again; a wallet that has a
+   * wallet contract is named with no other account (`409`), and moves only
+   * by a setup its owner finishes.
+   *
+   * The operations of the wallet contract are run with `WalletContract`, each
+   * request signed by the agent's key.
+   */
+  putWalletContract(accountId: string, agentPublicKey: string): Promise<WalletContractResponse> {
+    return runWithRetry(
+      () =>
+        this.client.PUT('/wallet/v1/contract', {
+          body: { account_id: accountId, agent_public_key: agentPublicKey },
+        }),
+      this.retry,
+    );
+  }
+
+  /** This wallet's wallet contract. Throws `NotFoundError` when it has none. */
+  getWalletContract(): Promise<WalletContractResponse> {
+    return runWithRetry(() => this.client.GET('/wallet/v1/contract'), this.retry);
   }
 
   // ------- Agent Connect binding -------

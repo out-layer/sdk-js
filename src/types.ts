@@ -2018,6 +2018,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/wallet/v1/owner/wallets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The wallets the signed-in owner holds
+         * @description Every wallet whose scope is `owner:<the session's account>:<generation>`:
+         *     the wallets agents made from exit links the account completed. Each
+         *     names its NEAR account, its generation, whether that generation is the
+         *     owner's current one, its wallet contract when it has one, and whether
+         *     OutLayer holds a policy for it (the chain is the authority); a wallet
+         *     with a wallet contract also names the key its contract's policy is
+         *     stored under (`contract_policy_pubkey`) and whether OutLayer holds that
+         *     policy (`contract_policy`) — see `PolicyOf`. Under the
+         *     same session the policy routes (`getPolicy`, `encryptPolicy`,
+         *     `signPolicy`, `openPolicy`, and `getRequest` for a policy write) take
+         *     `X-Wallet-Id` for a wallet of the current generation, and so does
+         *     `listTokens`, a catalog; `signPolicy` then signs for the session's
+         *     account as `caller` alone. At most three changes of one wallet's policy
+         *     over the version in force wait for its approvers at a time from the
+         *     owner's session, and three from the wallet's key (`409` beyond). A session
+         *     reaches no other wallet route.
+         */
+        get: operations["listOwnerWallets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/wallet/v1/policy": {
         parameters: {
             query?: never;
@@ -2027,11 +2062,18 @@ export interface paths {
         };
         /**
          * Get current decrypted policy
-         * @description Returns the wallet's current policy (decrypted by the keystore TEE),
-         *     plus the current usage counters used by velocity-limit checks.
+         * @description Returns one of the wallet's policies (decrypted by the keystore TEE),
+         *     `of` (`PolicyOf`, absent: `agent`), plus the usage counters of that
+         *     policy's own purse used by its velocity-limit checks. The answer names
+         *     the policy (`policy_of`) and the key it is stored under on chain
+         *     (`wallet_pubkey`). `of=wallet_contract` for a wallet with no wallet
+         *     contract is `400 bad_request`.
          *
          *     `policy` states whether a policy exists at all: `none` — no policy is
-         *     stored and every operation is allowed; `stored` — the `rules`,
+         *     stored and the built-in default judges: every operation but a call to
+         *     the intents contract (and, under `agent`, a raw signature with the
+         *     NEAR key). A wallet contract with no policy of its own is judged by
+         *     that default, never by the agent's policy; `stored` — the `rules`,
          *     `approval`, `capabilities` and `authorized_key_hashes` fields are the
          *     policy as written. A response without `policy` could not read the
          *     chain; it says nothing about the policy rather than guessing.
@@ -2039,7 +2081,8 @@ export interface paths {
          *     `version` and `locked` are the policy's state on chain: the version
          *     the next `store_wallet_policy` must exceed by one, and whether that
          *     write (and a delete) needs the approvers' quorum. Both absent when the
-         *     chain could not be read.
+         *     chain could not be read, and when the wallet has no policy
+         *     (`policy: none`).
          *
          *     A response that carries `version` describes ONE record of the chain,
          *     read at the newest block when the call is made: `rules`, `approval`,
@@ -2047,8 +2090,9 @@ export interface paths {
          *     `frozen` are that record's, so a policy stored a moment ago reads back
          *     as stored, with nothing to invalidate first. An RPC node a block behind
          *     can still answer the previous record for a moment: compare what you
-         *     wrote and retry on a mismatch. A response without `version` could not
-         *     read the chain and answers the coordinator's last copy. A record the
+         *     wrote and retry on a mismatch. A response without `version` has no
+         *     policy (`policy: none`) or could not read the chain and answers the
+         *     coordinator's last copy. A record the
          *     keystore could not decrypt is an error (`503` when the keystore is
          *     unavailable), never a version without its rules.
          */
@@ -2072,16 +2116,47 @@ export interface paths {
         put?: never;
         /**
          * Encrypt a policy for on-chain storage
-         * @description Sends a policy JSON to the keystore TEE for encryption. The returned
-         *     `encrypted_base64` is what gets stored in NEAR via
-         *     `store_wallet_policy(...)` after the keystore signs it; `policy_hash`
+         * @description Sends a policy JSON to the keystore TEE for encryption, as the
+         *     wallet's policy `policy_of` (`PolicyOf`, absent: `agent`). The
+         *     returned `encrypted_base64` is what gets stored in NEAR via
+         *     `store_wallet_policy(...)` after the keystore signs it, under the key
+         *     the answer names (`wallet_pubkey`); `policy_hash`
          *     is the sha256 of the canonical plaintext that was encrypted — what a
-         *     locked policy's approvers vote on.
+         *     locked policy's approvers vote on, and the statement's `vote` line.
+         *     `policy_of: wallet_contract` for a wallet with no wallet contract is
+         *     `400 bad_request`.
          *
          *     `approval.locked: true` is accepted only with a reachable quorum —
          *     `threshold` of at least 1 and at least that many approvers with an
          *     `id` — and is otherwise `400 invalid_request`: a lock nobody could
          *     lift is never stored.
+         *
+         *     **Check the ciphertext before you sign it into a transaction.** The
+         *     owner cannot decrypt `encrypted_base64`, so the answer carries what
+         *     holds it to a plaintext: `policy_json`, the exact text the keystore
+         *     encrypted, and the keystore's statement over the two
+         *     (`keystore_public_key`, `policy_statement_signature`, `policy_hash`).
+         *     The keystore signs it with its registration key in the keystore DAO,
+         *     an ed25519 key; a keystore without one encrypts nothing. The statement
+         *     is this text, one field per line, joined by `\n`, with no newline at
+         *     the end:
+         *
+         *     ```
+         *     OUTLAYER_WALLET_POLICY/V1
+         *     dao:<the keystore DAO's account>
+         *     wallet:<the policy's key as the contract stores it, ed25519:<hex>: wallet_pubkey>
+         *     blob:<sha256 of the decoded bytes of encrypted_base64, hex>
+         *     policy:<sha256 of the bytes of policy_json, hex>
+         *     vote:<policy_hash: sha256 of the canonical JSON of policy_json, hex>
+         *     ```
+         *
+         *     A client builds the text from its own values, verifies the Ed25519
+         *     signature with `keystore_public_key`, asks the keystore DAO through
+         *     its own RPC whether that key is a keystore's
+         *     (`is_keystore_approved({public_key})`), and reads `policy_json` to see
+         *     that it is the policy it asked for. The API passes the statement
+         *     through and checks none of it. `verifyPolicyStatement` of
+         *     `@outlayer/sdk` does the first three.
          */
         post: operations["encryptPolicy"];
         delete?: never;
@@ -2102,13 +2177,19 @@ export interface paths {
         /**
          * Sign an encrypted policy (for on-chain submission)
          * @description The keystore signs the message the contract rebuilds —
-         *     `store_wallet_policy:v2:{wallet_pubkey}:{version}:{locked}:{valid_until}:{len}:{encrypted_data}:{caller}` —
-         *     with the wallet's key. The signature, the encrypted data, the public
-         *     key, and the `version`, `locked` and `valid_until` the answer carries
-         *     form the payload for the on-chain `store_wallet_policy(...)` call:
-         *     pass all three exactly as answered, they are inside the signature.
-         *     `valid_until` is seven days from signing; the contract refuses the
-         *     signature after it.
+         *     `store_wallet_policy:v3:{wallet_pubkey}:{version}:{locked}:{unfreeze}:{valid_until}:{len}:{encrypted_data}:{caller}` —
+         *     with the key of the policy `policy_of` names (`PolicyOf`, absent:
+         *     `agent`): the wallet's own key for the agent's, the contract policy's
+         *     key for the wallet contract's (`400 bad_request` for a wallet with no
+         *     wallet contract). The answer names the policy (`policy_of`); each
+         *     policy has its own version, lock, approvers and cap of waiting changes. The signature, the encrypted data, the public
+         *     key, and the `version`, `locked`, `unfreeze` and `valid_until` the
+         *     answer carries form the payload for the on-chain
+         *     `store_wallet_policy(...)` call: pass all four exactly as answered,
+         *     they are inside the signature.
+         *     `valid_until` is seven days from signing — for a write the approvers
+         *     released, at most one day past the end of their approval; the
+         *     contract refuses the signature after it.
          *
          *     `caller` is the account that will SEND that call, and it is signed: the
          *     answer works for that account and no other. Sending the prepared payload
@@ -2119,17 +2200,65 @@ export interface paths {
          *     `approval.locked`, the keystore signs only with that policy's
          *     approvers' quorum. This call then answers `status: pending_approval`
          *     with the `approval_id` the approvers vote on (`approve` /
-         *     `reject`, as for any pending operation; `request_data.policy` is the
-         *     new policy they are approving) and a `request_id`. Once the threshold
+         *     `reject`, as for any pending operation) and a `request_id`. The
+         *     approval's `request_data` carries the new policy as the keystore
+         *     opened it, `policy_json`, with the keystore's statement over it and
+         *     its ciphertext (`keystore_public_key`, `policy_statement_signature`);
+         *     an approver reads the text only once that statement verifies with the
+         *     `policy_hash` of the `policy_update` operation it signs
+         *     (`verifyPolicyStatement` with `policyHash`). The current policy's
+         *     `webhook_url` receives `approval_needed` with the same
+         *     `request_data`. Once the threshold
          *     is met the signature is on `GET /wallet/v1/requests/{request_id}`
          *     (`status: success`, `result.wallet_signature`, `version`,
-         *     `locked`, `valid_until`, `encrypted_data`); the owner sends
+         *     `locked`, `unfreeze`, `valid_until`, `encrypted_data`); the owner sends
          *     `store_wallet_policy` with it, within `valid_until`. A vote the keystore does not count, or a policy that moved
          *     on under the approval, fails the request with the keystore's words.
          *     The first policy of a wallet, and any write over an unlocked policy,
          *     is signed at once.
          */
         post: operations["signPolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/v1/open-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read a policy's ciphertext, with the keystore's statement
+         * @description The plaintext of a policy ciphertext of this wallet, exactly as it was
+         *     encrypted, with the keystore's statement over the two — the same
+         *     statement `encrypt-policy` answers (`OUTLAYER_WALLET_POLICY/V1`).
+         *
+         *     This is how a stored policy is read without trusting the API: take
+         *     `encrypted_data` from your own `get_wallet_policy` view call on the
+         *     contract, ask here for its plaintext, and verify the statement — the
+         *     signature, the keystore's key in the DAO (`is_keystore_approved`),
+         *     `blob` against the bytes the chain holds, `policy` against the text
+         *     you are about to show. The same check holds the ciphertext of a
+         *     policy update its approvers released (`result.encrypted_data` of the
+         *     request) to its plaintext before it is signed into a transaction. The
+         *     statement's `vote` line, `policy_hash`, is the hash a locked policy's
+         *     approvers vote on for that plaintext.
+         *
+         *     `policy_of` (`PolicyOf`, absent: `agent`) names which of the wallet's
+         *     policies the ciphertext is; the answer names it back. A ciphertext
+         *     that is not that policy of this wallet, whose plaintext is not JSON,
+         *     or `policy_of: wallet_contract` for a wallet with no wallet contract
+         *     is `400`. The keystore signs the statement with its ed25519
+         *     registration key in the keystore DAO; a keystore without one opens
+         *     nothing.
+         */
+        post: operations["openPolicy"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2147,7 +2276,8 @@ export interface paths {
         put?: never;
         /**
          * Invalidate negative policy cache
-         * @description Forces the coordinator to drop its cached `no_policy` flag for a wallet.
+         * @description Forces the coordinator to drop its cached `no_policy` flag for both of
+         *     a wallet's policies.
          *     Call this after submitting `store_wallet_policy(...)` on-chain so that
          *     subsequent operations pick up the new policy without waiting for the
          *     5-minute TTL to expire. `GET /wallet/v1/policy` does not depend on it:
@@ -2224,10 +2354,10 @@ export interface paths {
          *     by IP. The approvals waiting on a wallet are listed to the wallet's
          *     own key (`GET /wallet/v1/pending_approvals`) and to its owner inside
          *     an owner's session (`GET /wallet/v1/pending_approvals_by_pubkey`). The
-         *     `wallet_pubkey` and `request_hash` are the values an approver binds
+         *     `wallet_pubkey`, `request_hash` and `valid_until` are the values an approver binds
          *     into the NEP-413 vote message
-         *     (`approve:{id}:{wallet_pubkey}:{request_hash}` /
-         *     `reject:{id}:{wallet_pubkey}:{request_hash}`); the dashboard renders `op`.
+         *     (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` /
+         *     `reject:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`); the dashboard renders `op`.
          */
         get: operations["getApprovalDetail"];
         put?: never;
@@ -2657,12 +2787,19 @@ export interface paths {
          *     no on-chain price is refused too: unpriced is not free.
          *
          *     **Waiting.** Synchronous by default: the connection is held until the
-         *     run finishes or the server's window elapses. Send `"async": true` for
-         *     anything longer — it returns at once with `call_id` and `poll_url`, and
-         *     that path has no window at all. A synchronous call that outruns the
-         *     window is settled, not suspended: `408`, charged for the compute
-         *     authorised and never for the operation. Do not retry it — the original
-         *     may still be running and will be charged.
+         *     run finishes or the server's window elapses — 90 seconds. Send
+         *     `"async": true` for anything longer — it returns at once with `call_id`
+         *     and `poll_url`, and that path has no window at all. A synchronous call
+         *     that outruns the window is settled, not suspended: `408`, charged for
+         *     the compute authorised if the call had started (nothing if it never
+         *     left the queue) and never for the operation. A settled call that had
+         *     not started is not run afterwards; one already running finishes, and
+         *     what it did stands. Do not retry it — the retry is a second call.
+         *
+         *     **Hanging up changes nothing.** A call ends with its result or with its
+         *     window whether or not the caller is still connected, and is settled
+         *     the same way. Until then it is in flight: on a subscription it holds
+         *     the key's slot (`429 call_already_in_flight`) for at most the window.
          */
         post: operations["callProject"];
         delete?: never;
@@ -2678,7 +2815,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Poll an asynchronous call */
+        /**
+         * Poll an asynchronous call
+         * @description Read with the payment key that made the call, by its secret, or with
+         *     the `wk_` of the wallet that owns that key. A key that was closed or
+         *     deleted still reads the calls it made. A call that is not the reader's
+         *     answers as one that does not exist.
+         */
         get: operations["getCallResult"];
         put?: never;
         post?: never;
@@ -3143,6 +3286,446 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/wallet/v1/contract/key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The enclave's key of this wallet's wallet contract
+         * @description The hash of the ML-DSA-65 public key the enclave signs this wallet's
+         *     wallet contract requests with, and the keystore's statement over it.
+         *     It is the second half of the pair of key hashes the wallet contract
+         *     is created with; the first half is the hash of the agent's own public
+         *     key. The owner installs the wallet contract on an account with that
+         *     pair, and the wallet then names the account with
+         *     `PUT /wallet/v1/contract`.
+         *
+         *     On-chain custody is for a wallet with an owner: one whose owner can
+         *     leave with its keys (`exit_owner` in `GET /wallet/v1/address`). Any
+         *     other wallet is refused with 400.
+         */
+        get: operations["getWalletContractKey"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/v1/contract": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read this wallet's wallet contract
+         * @description The account recorded as this wallet's wallet contract, the agent's
+         *     public key it was named with, that key's hash as it was read from
+         *     the account at that time, and the key the wallet contract's policy is
+         *     stored under on chain (`contract_policy_pubkey`, see `PolicyOf`). 404
+         *     when the wallet has none.
+         */
+        get: operations["getWalletContract"];
+        /**
+         * Name the account that is this wallet's wallet contract
+         * @description Records `account_id` as the wallet contract of this wallet: one its
+         *     owner installed without the setup page. The account is the owner's, a
+         *     sub-account of it, or the `0s` address (NEP-616) of a fresh wallet
+         *     contract of this pair on a build the keystore DAO approved; any other
+         *     account, such as one the agent made and holds a key of, is
+         *     `400 bad_request`. The
+         *     account's pair of key hashes is read from the chain (`w_public_key`),
+         *     and its second half has to be this wallet's `tee_key_hash` from
+         *     `GET /wallet/v1/contract/key`: an account set up for another wallet is
+         *     refused. The first half has to be the hash of `agent_public_key`: the
+         *     chain holds the hash, so the key is sent, and it is recorded as the
+         *     agent's key, the key the operation routes verify requests against.
+         *
+         *     A wallet has one wallet contract. Naming the account on record again
+         *     reads its pair again. The API key does not move a wallet that has a
+         *     wallet contract: another account, under the same agent key or another,
+         *     is `409 conflict`, and the wallet moves only by a setup its owner
+         *     finishes (`owner_signature` of `completeWalletContractSetup`). A
+         *     wallet contract's pair is set once, when it is installed.
+         *
+         *     The record is what requests are routed by. That the account is this
+         *     wallet's wallet contract is checked in the enclave, from the chain, on
+         *     every operation.
+         */
+        put: operations["putWalletContract"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/v1/contract/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether the owner has finished the setup, and the agent's sealed key
+         * @description The agent asks whether its owner has finished the setup it opened.
+         *     While the owner has not, the answer is `done: false` and
+         *     `collected: false` with the `wallet_id`. From the moment the owner
+         *     has, `done` is true and the answer carries the wallet contract's
+         *     account, the agent's public key, whose hash is the first half of the
+         *     contract's pair, and what the owner's page sealed to the one-time key
+         *     the setup was opened with: the owner's NEP-413 signature and the
+         *     Ed25519 public key that made it.
+         *
+         *     The agent takes none of the answer on the API's word. It opens the
+         *     seal with the private half of its one-time key; verifies the signature
+         *     over the message it builds itself from its owner's account (known from
+         *     its operator, never from an API answer) and the wallet id; reads on
+         *     chain that the signing key is a full-access key of the owner; derives
+         *     its key from the signature and requires its public key to be
+         *     `agent_public_key`; checks the keystore's statement over the hash of
+         *     the enclave's key (`GET /wallet/v1/contract/key`); accepts
+         *     `account_id` only when it is the `0s` address derived from the pair,
+         *     the owner's account or a sub-account of it; and reads on chain that
+         *     the account holds exactly the pair of the two keys' hashes.
+         *     `collectSetup` of `@outlayer/sdk` does all of it.
+         *
+         *     `sealed_agent_key` is present until the agent says it stored its key
+         *     (`POST /wallet/v1/contract/setup/collected`), and for 24 hours after
+         *     the owner finished at most. A setup finished more than 24 hours ago
+         *     and never collected answers 409: the sealed key is gone, and the
+         *     agent opens a new setup.
+         *
+         *     404 when the wallet has opened no setup, or its owner did not finish
+         *     the one it opened within the token's 24 hours.
+         */
+        get: operations["getWalletContractSetup"];
+        put?: never;
+        /**
+         * Open the setup of this wallet's wallet contract
+         * @description The agent opens a setup and gets a `token` to hand to its owner, as
+         *     the link
+         *     `https://app.outlayer.ai/wallet/custody#to=<hash>&setup=<token>`: in
+         *     the fragment, which the browser sends to no server, so the token
+         *     reaches no log, proxy or link preview. On that page the owner
+         *     installs the wallet contract, derives the agent's
+         *     key from a signature of their own, names the account, and leaves the
+         *     agent's key sealed to `recipient_public_key`. The agent then collects
+         *     it with `GET /wallet/v1/contract/setup`.
+         *
+         *     `recipient_public_key` is a one-time X-Wing public key (ML-KEM-768
+         *     with X25519) the agent makes for this setup and keeps the private
+         *     half of: the sealed key opens with that half alone, so the API
+         *     carries the agent's key and cannot read it. `to` in the link is the
+         *     SHA3-256 of that key, 64 lowercase hex characters: the page seals
+         *     only to a `recipient_public_key` with that hash, so a key the API
+         *     put in the agent's place is refused.
+         *
+         *     The token is valid for 24 hours and ends when the setup is finished.
+         *     Whoever holds it can name this wallet's wallet contract once, and
+         *     only as the owner account, a sub-account of it, or the `0s` address
+         *     (NEP-616) of a fresh wallet contract on a build the keystore DAO
+         *     approved (the address is the hash of the build and the whole first
+         *     state). A `0s` contract can be made by anyone with any agent key, so
+         *     a holder of the token who finishes first can name one with an agent
+         *     key of their own; a new setup finished by the owner replaces it. The
+         *     link carries the token in its fragment, and a spent token answers 409.
+         *     In every case the account is
+         *     taken only when its pair on chain holds this wallet's `tee_key_hash`
+         *     from `GET /wallet/v1/contract/key`. A wallet has one setup: opening again
+         *     replaces the token and the one-time key, and discards a sealed key
+         *     that was left and not collected.
+         *
+         *     On-chain custody is for a wallet with an owner: one whose owner can
+         *     leave with its keys (`exit_owner` in `GET /wallet/v1/address`). Any
+         *     other wallet is refused with 400.
+         */
+        post: operations["openWalletContractSetup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/v1/contract/setup/collected": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The agent stored its key; drop the sealed key
+         * @description The agent says it opened the sealed key, stored its key and read it
+         *     back. The sealed key is dropped: it is the agent's seed in a
+         *     ciphertext, and it is kept no longer than the agent needs to take it.
+         *     The answer is the setup as `GET /wallet/v1/contract/setup` then gives
+         *     it, with `collected: true` and no `sealed_agent_key`. A second call
+         *     changes nothing and answers the same.
+         *
+         *     No body is sent. 409 when the wallet has no finished setup, or its
+         *     sealed key waited 24 hours uncollected and is gone.
+         */
+        post: operations["markWalletContractSetupCollected"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/v1/contract/setup/owner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the owner's page installs
+         * @description What the holder of a setup token needs to install the wallet contract:
+         *     the wallet, its owner account, the hash of the enclave's key of the
+         *     wallet's wallet contract with the keystore's statement over it, the
+         *     agent's one-time key, and the NEP-413 request
+         *     whose signature by the owner's own key the agent's key is derived
+         *     from. The owner's page at `https://app.outlayer.ai/wallet/custody`
+         *     reads it.
+         *
+         *     A wallet that has a wallet contract already names it in
+         *     `current_contract`: its setup hands the same agent key over again, to
+         *     an agent on a new machine for instance. The owner's signature has to
+         *     be made by the key that made that agent key; the page refuses another
+         *     key's signature before it sends anything.
+         *
+         *     The token is the only credential, sent as `Authorization: Bearer
+         *     <token>`; no API key is sent. A token that is missing, unknown, has
+         *     expired or was replaced by a newer setup answers 404.
+         */
+        get: operations["getWalletContractSetupForOwner"];
+        put?: never;
+        /**
+         * Name the wallet contract's account and leave the agent's key
+         * @description The owner's page names the account the wallet contract is installed on
+         *     and leaves the agent's key for the agent, sealed to
+         *     `recipient_public_key` of the setup.
+         *
+         *     The account is recorded exactly as `PUT /wallet/v1/contract` records
+         *     it: its pair of key hashes is read from the chain (`w_public_key`),
+         *     its second half has to be this wallet's `tee_key_hash`, so a token
+         *     gives no way to point the wallet at a contract set up for another
+         *     wallet, and its first half has to be the hash of `agent_public_key`,
+         *     the key the page derived from the owner's signature. The sealed
+         *     key is stored as it came and returned to the agent by
+         *     `GET /wallet/v1/contract/setup` until the agent collects it.
+         *
+         *     The token is the credential, sent as `Authorization: Bearer
+         *     <token>`; no API key is sent. A wallet that has a wallet contract
+         *     moves its agent only with the owner's word as well:
+         *     `owner_signature`, a NEP-413 signature by a full-access key of the
+         *     owner, with the recipient `outlayer-wallet-contract-setup` and the
+         *     SHA-256 of the token as the nonce, of the text
+         *
+         *     ```
+         *     Give your OutLayer agent the wallet contract {account_id}. Sign it only on app.outlayer.ai, when you set up an agent of yours.
+         *     Owner: {owner}
+         *     Wallet: {wallet_id}
+         *     Agent key: {agent_key_hash}
+         *     ```
+         *
+         *     with `agent_key_hash` the hash of `agent_public_key` in hex. A
+         *     signature given for a wallet with no contract is checked all the
+         *     same.
+         */
+        post: operations["completeWalletContractSetup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/contract/v1/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The operations under way
+         * @description The agent's operations that are not over: waiting for the approvers
+         *     (`pending_approval`), for the agent's half (`awaiting_signature`), or
+         *     for the chain's answer (`relayed`). Newest first, at most 100. For an
+         *     agent that lost its place. An operation whose request is past use is
+         *     closed as it is read and is left out; the outcome of a `relayed` one
+         *     is read by asking for it by `id`.
+         *
+         *     Signed by the agent's key (see `AgentSignature`) over the method
+         *     `GET`, this path and an empty body.
+         */
+        get: operations["listWalletContractOperations"];
+        put?: never;
+        /**
+         * Ask for an operation of the wallet contract
+         * @description The agent asks for an operation under an `id` of its own choice. The
+         *     request is signed by the agent's key (see `AgentSignature`); no API key
+         *     is sent. The answer says where the operation stands:
+         *
+         *     * refused — a 4xx, and no operation exists under the `id`;
+         *     * `pending_approval` — the wallet contract's policy asks for its
+         *       approvers. `approval_id`
+         *       names the vote, which is read and cast on like any other
+         *       (`GET /wallet/v1/approval/{id}`, `POST /wallet/v1/approve/{id}`);
+         *       its type is `wallet_contract`, and it lives 24 hours: asked again
+         *       later than that, approved or not, the operation is closed. That
+         *       policy's `webhook_url` receives `approval_needed` with
+         *       `operation_id` (this `id`), `approval_id`, `type` and `required`;
+         *     * `awaiting_signature` — the operation is prepared: `message` is the
+         *       wallet contract's request for it and `tee_half` is the enclave's
+         *       half: its public key and its signature over that request.
+         *
+         *     **Asking again under the same `id` continues the same operation**, and
+         *     the body has to be the same operation: another content under a used
+         *     `id` is refused with `409 conflict`. An approval starts nothing. Once
+         *     the approvers have voted, the agent sends the same request again: an
+         *     approved operation is then prepared, and one whose vote ended any other
+         *     way is `closed` with the reason. For an operation that is past the
+         *     policy's judgement the answer is where it stands.
+         *
+         *     **Usage is counted when the request is prepared**, with the answer
+         *     that hands out `tee_half`, because from that moment the agent holds
+         *     everything it needs to execute the request. It is not given back: not
+         *     when the request is never relayed, and not when it fails on chain.
+         *
+         *     **The agent signs its half last.** Before signing, it checks that
+         *     `message` is the operation it asked for, from its own wallet contract:
+         *     the receiver, the method, the arguments and the amounts. It computes
+         *     the request's hash from `message` itself (no field of the answer
+         *     carries a hash to sign), holds `tee_half.public_key` to the enclave's
+         *     hash in the contract's pair (`w_public_key`, fixed when the contract
+         *     is initialized: the hash the agent confirmed on chain at setup),
+         *     and verifies `tee_half.signature` under that key. Then it signs
+         *     its half over the request and sends it to the `relay` route.
+         *     `WalletContract.run` of `@outlayer/sdk` does the checks, the signature
+         *     and the relay.
+         *
+         *     A prepared request that is not relayed within its ten minutes is `closed`: the
+         *     wallet contract accepts a request for ten minutes from its `created_at_ns`,
+         *     which the enclave sets 60 seconds back.
+         *     A `closed` operation stays closed; asking for the same thing again
+         *     takes another `id`.
+         *
+         *     A swap and a withdrawal to another chain go through 1Click. The request
+         *     sends the input to the deposit address of a quote made for this
+         *     operation, and `quote` carries its figures. The quote waits ten minutes
+         *     for the input; an input that arrives later is returned by 1Click to the
+         *     wallet contract. The result of a swap arrives in the wallet contract's
+         *     balance inside NEAR Intents, and so does a refund.
+         *
+         *     One operation of a wallet runs at a time, so its limits are counted
+         *     correctly (`409 wallet_busy`). A wallet contract operation is not a
+         *     row under `/wallet/v1/requests`: it is read at
+         *     `GET /wallet/contract/v1/operations/{id}`.
+         *
+         *     **A wallet has one prepared request at a time.** While another
+         *     operation of the wallet was handed `tee_half`, did not succeed (a
+         *     `failed` or `closed` one included), and is within the ten minutes the wallet contract takes its request for (and
+         *     30 seconds more for the chain's clock), a new operation is not
+         *     prepared: it is refused with `409 operation_waiting`, whose
+         *     `waiting_operation_id` is the waiting operation's `id`
+         *     (`OperationWaitingResponse`), and nothing is prepared under the new
+         *     `id`. Read the waiting operation by its `id`
+         *     (`GET /wallet/contract/v1/operations/{id}`), relay it if it waits for
+         *     the agent's half and is still wanted, or ask again once its time has
+         *     ended; an operation is not cancelled. Asking under the waiting
+         *     operation's own `id` continues it.
+         *
+         *     A live quote is counted against the wallet's quote budget before it
+         *     is asked for. When the counter cannot be reached the operation is
+         *     refused with `503 upstream_unavailable` and nothing is prepared.
+         */
+        post: operations["askWalletContractOperation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/contract/v1/operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where an operation stands
+         * @description The operation the agent asked for under `id`. A `relayed` operation
+         *     whose outcome is not recorded yet is looked up on chain and answered
+         *     as `success` or `failed` once the chain has it. For a swap or a
+         *     withdrawal to another chain whose input was sent, `route_status` is
+         *     1Click's status of the route.
+         *
+         *     Signed by the agent's key (see `AgentSignature`) over the method
+         *     `GET`, this path and an empty body.
+         */
+        get: operations["getWalletContractOperation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/wallet/contract/v1/operations/{id}/relay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add the agent's half and send the request to the wallet contract
+         * @description The agent sends its half: its public key and its ML-DSA-65 signature
+         *     over the request of an `awaiting_signature` operation. The half is
+         *     verified against the agent's hash in the contract's pair, joined with
+         *     the enclave's half, and the two are sent to
+         *     the wallet contract in a NEAR transaction whose gas the wallet's own
+         *     NEAR account pays. The answer is the operation as the chain settled
+         *     it: `success`, or `failed` with the chain's failure in `result`. A
+         *     transaction whose outcome did not come back leaves the operation
+         *     `relayed`, with its `tx_hash`; the next read settles it.
+         *
+         *     The half's signature is over the bytes
+         *     `"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/AGENT"` followed by the request's
+         *     32-byte hash, `SHA3-256("NEAR_WALLET_CONTRACT/V1" ‖ borsh(request))`,
+         *     which the agent computes from `message`. It is a pure ML-DSA-65
+         *     signature (FIPS 204) with an empty context; a randomized (hedged)
+         *     signature and a deterministic one are both accepted.
+         *
+         *     An operation that is not `awaiting_signature` is answered as it
+         *     stands, and nothing is sent.
+         *
+         *     Signed by the agent's key (see `AgentSignature`) over the method
+         *     `POST`, this path and the body.
+         */
+        post: operations["relayWalletContractOperation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3163,7 +3746,7 @@ export interface components {
              *     connection. No window applies on this path — long work belongs here.
              * @default false
              */
-            async: boolean;
+            async?: boolean;
             /**
              * @description Pin a specific published version instead of the active one.
              *     Refused with `invalid_version_key` (400) on a connector project:
@@ -3174,7 +3757,9 @@ export interface components {
             /**
              * @description Agent Connect: run under the BOUND asset account's name, so the
              *     guest's `NEAR_SENDER_ID` becomes e.g. `agent.tla` instead of the
-             *     wallet's own account. near-email turns that into the mailbox it
+             *     wallet's own account. A wallet with no active binding and with a
+             *     wallet contract (On-chain custody) runs as the wallet contract's
+             *     account. near-email turns that into the mailbox it
              *     sends from, and other connectors derive keys and state from it.
              *
              *     Opt-in, and off by default on purpose. A binding is a capability
@@ -3191,7 +3776,18 @@ export interface components {
              *     owner.
              * @default false
              */
-            use_bound_identity: boolean;
+            use_bound_identity?: boolean;
+            /**
+             * @description How the program's stdout comes back in `output`. `Json` parses it
+             *     as JSON, and a run whose stdout is not JSON ends `failed` with
+             *     `Failed to parse output as JSON`. `Text` returns it as a string.
+             *     `Bytes` returns it base64-encoded, as a string. The same three
+             *     formats `request_execution` takes on chain. The run that carries
+             *     out a task the owner approved answers in JSON.
+             * @default Json
+             * @enum {string}
+             */
+            response_format?: "Json" | "Text" | "Bytes";
             /**
              * @description The stored secret this run reads: the row `account_id` stored for
              *     this project under `profile`, decrypted inside the TEE only if the
@@ -3595,16 +4191,21 @@ export interface components {
          *     `call` does not permit it. `policy_update` is a write to a locked
          *     policy awaiting the approvers' quorum (`signPolicy`); it is never
          *     subject to `excluded_types` — the lock is its own check.
+         *     `wallet_contract` is the type of an approval opened for an operation
+         *     of a wallet contract (`POST /wallet/contract/v1/operations`): its
+         *     `request_data` is `{wallet_contract, id, op}`, it has no row under
+         *     `/wallet/v1/requests`, and the policy judges it by the kind of its
+         *     `op`.
          * @enum {string}
          */
-        RequestType: "call" | "transfer" | "withdraw" | "cross_chain_withdraw" | "limit_order" | "deposit" | "swap" | "confidential" | "intents_storage_deposit" | "policy_update";
+        RequestType: "call" | "transfer" | "withdraw" | "cross_chain_withdraw" | "limit_order" | "deposit" | "swap" | "confidential" | "intents_storage_deposit" | "policy_update" | "wallet_contract";
         /**
          * @description `partially_failed` occurs only for `w_execute_extension` (Agent Connect's extension door) and is a NORMAL outcome, not an error: the wallet detaches its promises, they execute concurrently and independently, and one failing neither reverts the others nor undoes the value they moved. Read `result.promises[]` for which did what.
          * @enum {string}
          */
         RequestStatus: "pending_deposit" | "processing" | "success" | "completed" | "partially_failed" | "failed" | "refunded" | "pending_approval" | "approved" | "rejected" | "cancelled" | "needs_review";
         /** @enum {string} */
-        ErrorCode: "missing_auth" | "invalid_api_key" | "session_required" | "session_replaced" | "not_wallet_owner" | "missing_wallet_id" | "invalid_wallet_id" | "missing_signature" | "invalid_signature" | "missing_timestamp" | "timestamp_expired" | "wallet_frozen" | "policy_denied" | "not_approver" | "insufficient_balance" | "storage_not_registered" | "recipient_not_found" | "memo_not_supported" | "below_min_amount_out" | "above_max_amount_in" | "wallet_underfunded" | "vault_underfunded" | "invalid_address" | "rate_limited" | "unsupported_chain" | "unsupported_token" | "no_liquidity" | "upstream_rejected" | "operation_limit_reached" | "request_not_found" | "approval_not_found" | "already_approved" | "bad_request" | "conflict" | "duplicate_idempotency_key" | "onchain_tx_failed" | "internal_error" | "keystore_error" | "service_unavailable" | "chain_unavailable" | "upstream_unavailable" | "route_unavailable" | "chain_refused" | "tx_rejected_by_node" | "confidential_jwt_expired" | "agent_connect_denied" | "wallet_busy" | "binding_not_found";
+        ErrorCode: "missing_auth" | "invalid_api_key" | "session_required" | "session_replaced" | "not_wallet_owner" | "missing_wallet_id" | "invalid_wallet_id" | "missing_signature" | "invalid_signature" | "missing_timestamp" | "timestamp_expired" | "wallet_frozen" | "wallet_contract_refused" | "policy_denied" | "not_approver" | "insufficient_balance" | "storage_not_registered" | "recipient_not_found" | "memo_not_supported" | "below_min_amount_out" | "above_max_amount_in" | "wallet_underfunded" | "vault_underfunded" | "invalid_address" | "rate_limited" | "unsupported_chain" | "unsupported_token" | "no_liquidity" | "upstream_rejected" | "operation_limit_reached" | "request_not_found" | "approval_not_found" | "already_approved" | "bad_request" | "conflict" | "operation_waiting" | "duplicate_idempotency_key" | "onchain_tx_failed" | "internal_error" | "keystore_error" | "service_unavailable" | "chain_unavailable" | "upstream_unavailable" | "route_unavailable" | "chain_refused" | "tx_rejected_by_node" | "confidential_jwt_expired" | "agent_connect_denied" | "wallet_busy" | "binding_not_found";
         ErrorResponse: {
             error: components["schemas"]["ErrorCode"];
             message?: string;
@@ -3812,6 +4413,14 @@ export interface components {
             /** @description Seconds until the counter that refused this clears; null when unknown. */
             retry_after_seconds?: number | null;
         };
+        /** @description The `409` of `POST /wallet/contract/v1/operations` when another operation of the wallet was handed `tee_half`, did not succeed, and the wallet contract may still take its request: its ten minutes, and 30 seconds more for the chain's clock, have not ended. Nothing is prepared under the `id` that was asked for. */
+        OperationWaitingResponse: {
+            /** @enum {string} */
+            error: "operation_waiting";
+            message: string;
+            /** @description The `id` the agent asked for the waiting operation under. Read it at `GET /wallet/contract/v1/operations/{id}` and relay it if it waits for the agent's half and is still wanted; once it has succeeded, or its time has ended, the next operation is prepared. There is no cancel. */
+            waiting_operation_id: string;
+        };
         /**
          * @description A `409` meaning another money-moving operation is using this wallet.
          *
@@ -3832,7 +4441,7 @@ export interface components {
              * @description What the holder is doing. Present even when `in_flight_request_id` is `null`, and worth branching on: a transfer clears in seconds while a cross-chain withdraw can run for many minutes, and that is the difference between retrying at once and backing off. `repair` is the odd one — a read of a request left unresolved settles it under the same lock, and that finishes quickly.
              * @enum {string|null}
              */
-            in_flight_operation?: null | "transfer" | "call" | "swap" | "delete" | "withdraw" | "cross_chain_withdraw" | "cross_chain_deposit" | "limit_order" | "storage_deposit" | "intents_transfer" | "intents_deposit" | "intents_storage_deposit" | "confidential" | "confidential_deposit" | "repair" | "policy_update";
+            in_flight_operation?: null | "transfer" | "call" | "swap" | "delete" | "withdraw" | "cross_chain_withdraw" | "cross_chain_deposit" | "limit_order" | "storage_deposit" | "intents_transfer" | "intents_deposit" | "intents_storage_deposit" | "confidential" | "confidential_deposit" | "repair" | "policy_update" | "wallet_contract";
         };
         /**
          * @description A `403` from the Agent Connect pre-flight: the request was refused BEFORE it was signed, so no gas was spent, and the refusal names the rule the wallet contract would have panicked on.
@@ -3868,7 +4477,7 @@ export interface components {
              * @default hos_lease
              * @enum {string}
              */
-            kind: "hos_lease" | "personal_account";
+            kind?: "hos_lease" | "personal_account";
             /** @description `hos_lease`: required; the account that authorized the lane, as reported at provisioning (informational — authorization is proven by the on-chain control set). `personal_account`: optional, and must equal `asset_account_id` — the owner IS the account. */
             owner_account_id?: string;
             /** @description `hos_lease` only (REQUIRED there, REJECTED for `personal_account`): wallet implementation version, read from the asset account's `hos_lease()`. Pins which request decoder applies; an unsupported value is rejected at binding time (terminal, do not retry). */
@@ -4219,7 +4828,7 @@ export interface components {
              * @description When `true`, the call returns immediately with `status=processing` and a `poll_url`; the withdrawal settles in the background and the caller polls `GET /wallet/v1/requests/{request_id}` for the terminal status. **Recommended for cross-chain withdrawals**, whose bridge can take longer than the synchronous response window. When `false` (default) the call blocks until the withdrawal settles. Auth, policy and validation errors are returned synchronously in both modes; in async mode only an execution failure surfaces as the request's `failed` status.
              * @default false
              */
-            async: boolean;
+            async?: boolean;
         };
         IntentsTransferRequest: {
             /** @description Recipient NEAR account id (named or 64-hex implicit). Credited inside `intents.near`; the account need not exist on-chain. */
@@ -4606,13 +5215,13 @@ export interface components {
              * @default intents
              * @enum {string}
              */
-            recipient_type: "intents" | "confidential_intents" | "destination_chain";
+            recipient_type?: "intents" | "confidential_intents" | "destination_chain";
             /**
              * @description Which of this wallet's balances funds the order — and is refunded the unfilled remainder. `intents`: the public intents balance. `confidential_intents`: the confidential balance; the order then pays out to the confidential balance too (`recipient_type` must be `confidential_intents` or omitted — anything else is `400`, mixed routing is not offered), needs the `confidential` capability as well as `limit_order`, and is reachable only where confidential intents are configured (`503` otherwise).
              * @default intents
              * @enum {string}
              */
-            deposit_type: "intents" | "confidential_intents";
+            deposit_type?: "intents" | "confidential_intents";
             /**
              * Format: date-time
              * @description When the order expires. Omitted → 7 days.
@@ -4893,7 +5502,7 @@ export interface components {
              * @default nep413
              * @enum {string}
              */
-            format: "nep413";
+            format?: "nep413";
         };
         SignMessageResponse: {
             account_id?: string;
@@ -4937,6 +5546,48 @@ export interface components {
             limits?: components["schemas"]["PolicyLimits"];
             time_restrictions?: components["schemas"]["TimeRestrictions"];
             rate_limit?: components["schemas"]["RateLimit"];
+            /** @description Addresses a payment on NEAR to which is not counted in the limits, one entry per address. */
+            recipients?: components["schemas"]["RecipientRule"][];
+        };
+        /**
+         * @description An address a payment to which is outside the general caps.
+         *
+         *     A payment to it on NEAR — `transfer`, `withdraw` to that account,
+         *     `intents_transfer` — is not counted in `limits` and not held to them,
+         *     not held to the hourly count (`rate_limit`, `limits.hourly_tx_count`),
+         *     and not put before the approvers by `approval`. Everything else still
+         *     applies: `frozen`, `transaction_types`, `allowed_tokens`, the address
+         *     list, `time_restrictions` and the capabilities. A withdrawal to another
+         *     chain is counted (an address names no chain; the same string elsewhere
+         *     is another holder), and so is a `call` or any other kind aimed at it: a
+         *     NEP-141 token sent back from the wallet's NEAR account is an
+         *     `ft_transfer` call, judged as one.
+         *
+         *     Every payment is recorded under its recipient whatever the rules say,
+         *     and the payments to exempt addresses are taken off the totals when an
+         *     operation is judged: making an address exempt frees what was paid to it
+         *     earlier in the window, and dropping the exemption counts it again. The
+         *     `usage` a policy read returns is the gross total.
+         *
+         *     A rule does not list an address: under a whitelist the address must be
+         *     on `addresses.list`. An entry for an address the list refuses, an
+         *     address named twice, `exempt: false` and a member the schema does not
+         *     name are refused when the policy is stored.
+         *
+         *     For an agent with a wallet contract, the contract is the address to
+         *     exempt in the agent's own policy (`policy_of: agent`): money taken out
+         *     for a piece of work returns to it whatever the working account's daily
+         *     limit. The return is still held to the token list: under the site's
+         *     protected start, NEAR and the tokens with a limit row, so a token
+         *     without one cannot be returned until the owner adds a row. A token on
+         *     the working account's NEAR account returns by an `ft_transfer` call,
+         *     which is counted and needs `call` allowed.
+         */
+        RecipientRule: {
+            /** @description An account or address, matched as `addresses.list` matches (an EVM address in any letter case). */
+            address: string;
+            /** @enum {boolean} */
+            exempt: true;
         };
         /**
          * @description Per-period spending limits. The amount fields are maps of
@@ -5013,10 +5664,12 @@ export interface components {
              *     later `store_wallet_policy` — including the one that clears this
              *     flag — and every `delete_wallet_policy` waits for `threshold`
              *     votes (`signPolicy` answers `pending_approval`). The owner alone
-             *     can set it, as a tightening, and cannot clear it. Freezing and
-             *     unfreezing are not policy writes and stay the owner's. Accepted
-             *     only with a reachable quorum: `threshold` ≥ 1 and at least that
-             *     many approvers with an `id`.
+             *     can set it, as a tightening, and cannot clear it. Freezing stays
+             *     the owner's (`freeze_wallet`); while the lock holds, the freeze is
+             *     lifted only by a policy write with `unfreeze`, under the quorum.
+             *     Accepted only with a reachable quorum — `threshold` ≥ 1 and at
+             *     least that many approvers with an `id` — and only when the
+             *     account storing the policy is none of the approvers.
              */
             locked?: boolean;
             /**
@@ -5124,7 +5777,7 @@ export interface components {
              * @default utf8
              * @enum {string}
              */
-            encoding: "utf8" | "hex";
+            encoding?: "utf8" | "hex";
         };
         EvmSignTransactionRequest: {
             chain: components["schemas"]["Chain"];
@@ -5148,7 +5801,7 @@ export interface components {
              * @default utf8
              * @enum {string}
              */
-            encoding: "utf8" | "hex" | "base64";
+            encoding?: "utf8" | "hex" | "base64";
         };
         SolanaSignTransactionRequest: {
             chain: components["schemas"]["Chain"];
@@ -5161,23 +5814,63 @@ export interface components {
             chain: components["schemas"]["Chain"];
             wallet_id: string;
         };
+        /**
+         * @description Which of a wallet's policies a request is about. A wallet with a
+         *     wallet contract has two, each an entry of its own in the policy
+         *     contract with its own key, version, lock, freeze, approvers, waiting
+         *     changes and spend counters: the agent's (`agent`), under the wallet's
+         *     own key, over what the enclave signs for the agent's working account
+         *     alone; and the wallet contract's (`wallet_contract`), under a key the
+         *     enclave derives for it (`contract_policy_pubkey`), over what the
+         *     enclave co-signs from the contract — every operation of
+         *     `/wallet/contract/v1/operations` is judged by it and counted in its
+         *     limits, never the agent's. The owner stores both in one transaction,
+         *     two `store_wallet_policy` actions. Nothing links the two entries:
+         *     `freeze_wallet` freezes the entry it names, and each is locked or
+         *     unlocked on its own. The wallet contract's entry stops what leaves the
+         *     wallet contract, the agent's stops the working account; freezing one
+         *     leaves the other running, so an owner who means to stop both sends one
+         *     `freeze_wallet` action per key in one transaction. If the agent's key
+         *     may have leaked, the wallet contract's entry is the one that stops
+         *     moves made with that key. The wallet contract's policy must
+         *     be stored by the wallet's exit owner: stored by any other account,
+         *     every operation of the wallet contract answers `403 policy_denied`.
+         *     The agent's policy is enforced whoever stored it. A wallet without a wallet contract
+         *     has the agent's policy alone; asking for `wallet_contract` there is
+         *     `400 bad_request`.
+         * @default agent
+         * @enum {string}
+         */
+        PolicyOf: "agent" | "wallet_contract";
         PolicyResponse: {
             wallet_id: string;
-            /** @description NEAR account that owns the policy. */
+            policy_of: components["schemas"]["PolicyOf"];
+            /** @description The key the policy is stored under on chain, `ed25519:<hex>`: the wallet's own key for the agent's policy, `contract_policy_pubkey` for the wallet contract's. */
+            wallet_pubkey: string;
+            /** @description The wallet's own key, `ed25519:<hex>`, whichever policy is read. */
             controller: string;
+            /** @description Whether the wallet starts no operation: `true` when the contract's freeze flag is set (the owner's instant brake) or when the policy's own `frozen` is (see `EncryptPolicyRequest.frozen`). */
             frozen: boolean;
+            /** @description The policy's own `frozen` alone. A write built from this response sends it as `frozen` to keep the freeze; sending `false`, or leaving it out, lifts it. */
+            policy_frozen: boolean;
+            /** @description The policy contract's freeze of this entry (`freeze_wallet` under `wallet_pubkey`), whichever policy `of` names: `unfreeze_wallet` lifts it, except while the policy is locked; then a policy write with `unfreeze`, which the approvers' quorum decides, lifts it and the lock stays. */
+            contract_frozen: boolean;
             /**
              * Format: int64
-             * @description The policy's version on chain; the next `store_wallet_policy` carries this plus one. `0` for a policy stored before versions. Absent when the chain could not be read.
+             * @description The policy's version on chain; the next `store_wallet_policy` carries this plus one. `0` for a policy stored before versions. Absent when the chain could not be read, and when the wallet has no policy: the next write then continues a deleted policy's versions, so take its version from `sign-policy`.
              */
             version?: number;
             /** @description Whether the next policy write and the delete need the approvers' quorum (`approval.locked` of the stored policy, as the contract holds it). Absent when the chain could not be read. */
             locked?: boolean;
             /**
-             * @description Whether the wallet has a policy at all. `none`: no policy is
-             *     stored — every operation is allowed (the engine's own rules,
-             *     which no policy relaxes, still hold: account-control operations
-             *     on the extension door are refused for every wallet). `stored`:
+             * @description Whether the policy `policy_of` names exists at all. `none`: no
+             *     policy is stored — the built-in default judges: every operation
+             *     but a call to the intents contract (and, under `agent`, a raw
+             *     signature with the NEAR key); the engine's own rules, which no
+             *     policy relaxes, still hold: account-control operations on the
+             *     extension door are refused for every wallet. A wallet contract
+             *     with no policy of its own is judged by that default, never by the
+             *     agent's policy. `stored`:
              *     a policy exists and `rules`, `approval`, `capabilities` and
              *     `authorized_key_hashes` are it, as written — every capability
              *     it does not name is at that capability's default, which is DENY
@@ -5194,10 +5887,10 @@ export interface components {
             authorized_key_hashes?: string[];
             refund_addresses?: components["schemas"]["RefundAddresses"];
             /**
-             * @description Current accumulated usage per token, per period — spent amounts
-             *     from the coordinator's counters, present whether or not a policy
-             *     is stored. Same shape as `PolicyLimits` — used for client-side
-             *     velocity-limit visualization.
+             * @description Current accumulated usage per token, per period, of this policy's
+             *     own purse — spent amounts from the coordinator's counters, present
+             *     whether or not a policy is stored. Same shape as `PolicyLimits` —
+             *     used for client-side velocity-limit visualization.
              */
             usage?: {
                 [key: string]: unknown;
@@ -5205,6 +5898,7 @@ export interface components {
         };
         EncryptPolicyRequest: {
             wallet_id: string;
+            policy_of?: components["schemas"]["PolicyOf"];
             rules: components["schemas"]["PolicyRules"];
             approval?: components["schemas"]["ApprovalConfig"];
             capabilities?: components["schemas"]["Capabilities"];
@@ -5215,6 +5909,8 @@ export interface components {
             webhook_url?: string;
             authorized_key_hashes?: string[];
             refund_addresses?: components["schemas"]["RefundAddresses"];
+            /** @description The policy's own freeze; absent is `false`. While it is `true` the wallet starts no operation, whatever the contract's freeze flag says. It changes only by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both wait for the approvers' quorum, in which the owner has no vote (a lock naming the owner is refused when it is stored). The contract's `freeze_wallet` is the owner's instant brake; under a lock it is lifted by a policy write with `unfreeze`, under the quorum. */
+            frozen?: boolean;
         };
         /**
          * @description Where a failed cross-chain deposit refunds, per source chain: the
@@ -5238,9 +5934,33 @@ export interface components {
         };
         EncryptPolicyResponse: {
             encrypted_base64: string;
+            policy_of: components["schemas"]["PolicyOf"];
+            /** @description The key the policy is stored under on chain, `ed25519:<hex>`: the statement's `wallet` line and `store_wallet_policy`'s `wallet_pubkey`. */
             wallet_pubkey: string;
-            /** @description sha256 (hex) of the canonical plaintext that was encrypted — every object's keys sorted, compact — which a locked policy's approvers vote on inside the `policy_update` operation. */
+            /** @description The statement's `vote` line: sha256 (hex) of the canonical plaintext that was encrypted — every object's keys sorted, compact — which a locked policy's approvers vote on inside the `policy_update` operation. */
             policy_hash: string;
+            /** @description The plaintext the keystore encrypted, byte for byte: the policy as it will be read from the chain. The statement's `policy` line is the sha256 of these bytes. */
+            policy_json: string;
+            /** @description The keystore's registration key, `ed25519:<base58>`: the key the keystore DAO's `is_keystore_approved` takes. */
+            keystore_public_key: string;
+            /** @description That key's Ed25519 signature over the `OUTLAYER_WALLET_POLICY/V1` statement, 64 bytes in hex. */
+            policy_statement_signature: string;
+        };
+        OpenPolicyRequest: {
+            /** @description A policy's ciphertext, base64: `encrypted_data` of the contract's `get_wallet_policy`, or of a released policy update. */
+            encrypted_data: string;
+            policy_of?: components["schemas"]["PolicyOf"];
+        };
+        OpenPolicyResponse: {
+            policy_of: components["schemas"]["PolicyOf"];
+            /** @description The plaintext of `encrypted_data`, byte for byte. The statement's `policy` line is the sha256 of these bytes. */
+            policy_json: string;
+            /** @description The statement's `vote` line: the canonical hash of `policy_json` that a locked policy's approvers vote on, hex. */
+            policy_hash: string;
+            /** @description The keystore's registration key, `ed25519:<base58>`: the key the keystore DAO's `is_keystore_approved` takes. */
+            keystore_public_key: string;
+            /** @description That key's Ed25519 signature over the `OUTLAYER_WALLET_POLICY/V1` statement, 64 bytes in hex. */
+            policy_statement_signature: string;
         };
         SignPolicyRequest: {
             encrypted_data: string;
@@ -5249,11 +5969,16 @@ export interface components {
              *     the signature is usable by that account only.
              */
             caller: string;
+            /** @description The write also lifts the contract's freeze (`freeze_wallet`) of the entry `policy_of` names, and of no other; absent is `false`. Under a lock the approvers vote on it with the rest of the write, and it is how a locked wallet is unfrozen: the contract refuses `unfreeze_wallet` while the policy is locked, and the lock stays. */
+            unfreeze?: boolean;
+            policy_of?: components["schemas"]["PolicyOf"];
         };
         /** @description The signature, or — when the policy on chain is locked — the approval the write waits on. Told apart by `status`: a signature has none. */
         SignPolicyResponse: components["schemas"]["SignedPolicy"] | components["schemas"]["PolicyUpdatePending"];
         SignedPolicy: {
+            policy_of: components["schemas"]["PolicyOf"];
             signature_hex: string;
+            /** @description The key of the policy's entry, hex; `wallet_pubkey` is `ed25519:` and this. */
             public_key_hex: string;
             /**
              * Format: int64
@@ -5262,9 +5987,11 @@ export interface components {
             version: number;
             /** @description The new policy's `approval.locked`, as the keystore read it from the plaintext. `store_wallet_policy` must be called with exactly this; it is inside the signature. */
             locked: boolean;
+            /** @description Whether the write lifts the contract's freeze, as asked. `store_wallet_policy` must be called with exactly this; it is inside the signature. */
+            unfreeze: boolean;
             /**
              * Format: int64
-             * @description Unix seconds after which the contract refuses this signature — seven days from signing. `store_wallet_policy` must be called with exactly this; it is inside the signature.
+             * @description Unix seconds after which the contract refuses this signature — seven days from signing, and for a write the approvers released at most one day past the end of their approval. `store_wallet_policy` must be called with exactly this; it is inside the signature.
              */
             valid_until: number;
             /** @description sha256 (hex) of the new policy's canonical plaintext. */
@@ -5275,17 +6002,18 @@ export interface components {
         PolicyUpdatePending: {
             /** @enum {string} */
             status: "pending_approval";
+            policy_of: components["schemas"]["PolicyOf"];
             /** Format: uuid */
             approval_id: string;
             /**
              * Format: uuid
-             * @description Where the signature appears once the threshold is met: `GET /wallet/v1/requests/{request_id}` → `status: success`, `result` = `{wallet_signature, public_key_hex, wallet_pubkey, version, locked, valid_until, policy_hash, request_hash, encrypted_data, caller}`. `status: failed` with `result.error` when the keystore refused the votes or the policy moved on.
+             * @description Where the signature appears once the threshold is met: `GET /wallet/v1/requests/{request_id}` → `status: success`, `result` = `{policy_of, wallet_signature, public_key_hex, wallet_pubkey, version, locked, unfreeze, valid_until, policy_hash, request_hash, encrypted_data, caller}`. `status: failed` with `result.error` when the keystore refused the votes or the policy moved on.
              */
             request_id: string;
-            /** @description The `policy_update` operation hash the approvers sign (see `Nep413Auth`): `{wallet_pubkey, policy_hash, version, locked, caller}`, canonical. */
+            /** @description The `policy_update` operation hash the approvers sign (see `Nep413Auth`): `{kind: "policy_update", wallet_pubkey, policy_hash, version, locked, unfreeze, replaces_updated_at, caller}`, canonical. `replaces_updated_at` is the policy entry's `updated_at` on chain (nanoseconds, a decimal string): the votes are on that state, and a write or a freeze after it leaves them counting for nothing. */
             request_hash: string;
             required_approvals: number;
-            /** @description What the approvers are approving: `policy` (the new policy's plaintext, as it will be stored), `policy_hash`, `version`, `locked`, `caller`, `wallet_pubkey`, `encrypted_data`. */
+            /** @description What the approvers are approving: `policy_of` (the policy the change is of, whose approvers decide it), `policy_hash`, `version`, `locked`, `unfreeze` (the write also lifts the contract's freeze), `caller`, `wallet_pubkey` (that policy's key), `encrypted_data`, and `policy_json` (the new policy's plaintext, byte for byte) with `keystore_public_key` and `policy_statement_signature`, the keystore's statement over it. An approver shows `policy_json` only when that statement verifies with the `policy_hash` of the operation it signs. `in_force` is the policy the change replaces, the same way: `encrypted_data` (its ciphertext on chain), `policy_json`, `keystore_public_key`, `policy_statement_signature` and `policy_hash`; an approver reads it only when that ciphertext is the one on chain and the statement verifies, to say what the change does to the policy in force, its freeze included. */
             request_data: {
                 [key: string]: unknown;
             };
@@ -5314,7 +6042,7 @@ export interface components {
             decoded_effects?: {
                 [key: string]: unknown;
             } | null;
-            /** @description Canonical request hash to SIGN — approvers sign `approve:{approval_id}:{wallet_pubkey}:{request_hash}` (see `Nep413Auth`), or have their wallet contract resolve it (see `ContractVoteAuth`). */
+            /** @description Canonical request hash to SIGN — approvers sign `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` (see `Nep413Auth`), or have their wallet contract resolve it (see `ContractVoteAuth`). */
             request_hash: string;
             /**
              * @description Always `requires_approval` for a pending row.
@@ -5326,11 +6054,16 @@ export interface components {
             approved: number;
             /** Format: date-time */
             expires_at: string;
+            /**
+             * Format: int64
+             * @description `expires_at` in unix seconds: the end of the approval, the last field of the vote's text. The keystore counts no vote from then on by its own clock, which its host supplies, so a vote cannot be used after its approval has ended.
+             */
+            valid_until: number;
         };
         PendingApprovalsResponse: {
             approvals: components["schemas"]["PendingApproval"][];
         };
-        /** @description Public, read-only detail for one pending approval (`getApprovalDetail`). Returns only non-sensitive metadata. `wallet_pubkey` + `request_hash` are what an approver binds into its vote (see `Nep413Auth` and `ContractVoteAuth`); the dashboard renders `op`. */
+        /** @description Public, read-only detail for one pending approval (`getApprovalDetail`). Returns only non-sensitive metadata. `wallet_pubkey`, `request_hash` and `valid_until` are what an approver binds into its vote (see `Nep413Auth` and `ContractVoteAuth`); the dashboard renders `op`. */
         ApprovalDetail: {
             /** Format: uuid */
             id: string;
@@ -5351,10 +6084,20 @@ export interface components {
             decoded_effects?: {
                 [key: string]: unknown;
             } | null;
-            /** @description On-chain wallet pubkey bound into the approve/reject vote message. */
+            /** @description The key of the policy the approval is decided under, bound into the approve/reject vote message: the wallet contract's policy key for an operation of a wallet contract (`request_type: wallet_contract`) and for a change of that policy, the wallet's own key otherwise. A vote for one of a wallet's policies is never a vote for the other. Empty when it could not be resolved. */
             wallet_pubkey: string;
+            /**
+             * @description Which of the wallet's policies (`PolicyOf`) the approval is decided under; null when it could not be resolved.
+             * @enum {string|null}
+             */
+            policy_of?: "agent" | "wallet_contract" | null;
             /** Format: date-time */
             expires_at: string;
+            /**
+             * Format: int64
+             * @description `expires_at` in unix seconds: the end of the approval, the last field of the vote's text. The keystore counts no vote from then on by its own clock, which its host supplies, so a vote cannot be used after its approval has ended.
+             */
+            valid_until: number;
             /** Format: date-time */
             created_at: string;
             /** @description Signatures collected so far. */
@@ -5376,11 +6119,15 @@ export interface components {
         /**
          * @description NEP-413 signed authentication payload. The signed message binds the
          *     wallet's on-chain pubkey so a vote can't be replayed onto another wallet:
-         *     `approve:{approval_id}:{wallet_pubkey}:{request_hash}` for approve, or
-         *     `reject:{approval_id}:{wallet_pubkey}:{request_hash}` for reject. The
-         *     `wallet_pubkey` and `request_hash` come from `getApprovalDetail` (or
-         *     `listPendingApprovals`). `recipient` for the NEP-413 signature is the
-         *     wallet contract id.
+         *     `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` for approve, or
+         *     `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` for reject. The
+         *     `wallet_pubkey`, `request_hash` and `valid_until` come from
+         *     `getApprovalDetail` (or `listPendingApprovals`); no vote counts from
+         *     `valid_until` on. Sign only a `valid_until` that equals the approval's
+         *     `expires_at` and lies within the next 24 hours: the keystore counts a
+         *     vote from 24 hours before its end, so a vote for a later end is one
+         *     the API could hold back and use then. `recipient` for the NEP-413
+         *     signature is the wallet contract id.
          */
         Nep413Auth: {
             signature: string;
@@ -5392,8 +6139,9 @@ export interface components {
          * @description A vote from an approver without access keys: a NEP-616 wallet contract
          *     owned by an EVM key or a passkey. `authorization` is the blob the
          *     approver's wallet resolves, sent verbatim; its payload must be the same
-         *     string a key holder signs, `approve:{approval_id}:{wallet_pubkey}:{request_hash}`
-         *     or `reject:{approval_id}:{wallet_pubkey}:{request_hash}`.
+         *     string a key holder signs, `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
+         *     or `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`,
+         *     with a `valid_until` checked as `Nep413Auth` says.
          *
          *     Accepted only from an account running a wallet build this deployment
          *     lists. The coordinator calls `w_is_signature_allowed` and
@@ -5679,6 +6427,287 @@ export interface components {
             balances: components["schemas"]["ConfidentialBalanceEntry"][];
             account_id: string;
         };
+        WalletContractKeyResponse: {
+            /** @description The hash of the enclave's ML-DSA-65 public key of this wallet's wallet contract, `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ public key)`, 32 bytes in hex: the second half of the pair the contract is created with. Used only once `tee_key_signature` verifies. */
+            tee_key_hash: string;
+            /**
+             * @description The standard of the wallet contract the key is for.
+             * @enum {string}
+             */
+            standard: "wallet-two-key-ml-dsa-65";
+            /**
+             * @description The root the enclave's key is derived under.
+             * @enum {string}
+             */
+            root: "ckd-bls12-381:0";
+            /** @description The owner scope the key is in, `owner:<account>:<generation>`, as the keystore has it. The owner's page and the agent's SDK check that `<account>` is the wallet's owner. */
+            scope: string;
+            /** @description The registration key of the keystore that answered, `ed25519:<base58>`. Before `tee_key_hash` is used, the owner's page and the agent's SDK ask the keystore DAO (`is_keystore_approved(public_key)` on `dao.outlayer.near`, or `dao.outlayer.testnet`) whether it is an approved keystore's key. */
+            keystore_public_key: string;
+            /** @description The Ed25519 signature by `keystore_public_key`, 64 bytes in hex, over the keystore's statement: the UTF-8 text of seven lines joined by `\n`, with no newline at the end: `OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2`, `dao:<keystore DAO account>`, `scope:<scope>`, `wallet:<wallet id>`, `standard:<standard>`, `root:<root>`, `tee_hash:<tee_key_hash>`. The owner's page and the agent's SDK verify it before they use `tee_key_hash`: the API carries the hash, and a hash other than the keystore's fails the signature. */
+            tee_key_signature: string;
+        };
+        PutWalletContractRequest: {
+            /** @description The NEAR account the wallet contract is installed on. */
+            account_id: string;
+            /** @description The agent's ML-DSA-65 public key, 1952 bytes in standard base64 with padding (2604 characters): the key whose hash is the first half of the contract's pair. */
+            agent_public_key: string;
+        };
+        WalletContractResponse: {
+            /** @description The wallet contract's account. */
+            account_id: string;
+            /** @description The agent's ML-DSA-65 public key, 1952 bytes in standard base64 with padding (2604 characters), as the account was named with it. */
+            agent_public_key: string;
+            /** @description The hash of `agent_public_key`, `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ public key)`, 32 bytes in hex: the first half of the wallet contract's pair, as it was read from the chain when the account was named. */
+            agent_key_hash: string;
+            /**
+             * @description The key root the TEE's key of the wallet contract comes from, as the keystore named it when the account was recorded.
+             * @example ckd-bls12-381:0
+             */
+            root: string;
+        };
+        /** @description The wallet contract on record, with the key its policy is stored under. */
+        WalletContractView: components["schemas"]["WalletContractResponse"] & {
+            /** @description The key the wallet contract's policy (`policy_of: wallet_contract`) is stored under in the policy contract: its entry, apart from the agent's policy under the wallet's own key. */
+            contract_policy_pubkey: string;
+        };
+        OpenWalletContractSetupRequest: {
+            /** @description The agent's one-time X-Wing public key, 1216 bytes in standard base64 with padding (1624 characters): what the owner's page seals the owner's signature to. The setup link carries its SHA3-256 in hex as `to`. */
+            recipient_public_key: string;
+        };
+        OpenWalletContractSetupResponse: {
+            /** @description What the agent hands to its owner, in the link `https://app.outlayer.ai/wallet/custody#to=<hash>&setup=<token>` (the fragment), where `to` is the SHA3-256 of `recipient_public_key` in hex. Whoever holds it can name this wallet's wallet contract once, as the owner account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build. */
+            token: string;
+            /**
+             * Format: date-time
+             * @description When the token stops opening the setup, 24 hours after it was opened.
+             */
+            expires_at: string;
+        };
+        WalletContractSetupForOwner: {
+            /** @description The wallet the setup is of. */
+            wallet_id: string;
+            /** @description The account that owns the wallet: the one whose key signs. */
+            owner: string;
+            /** @description The hash of the enclave's ML-DSA-65 public key of this wallet's wallet contract, `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ public key)`, 32 bytes in hex: the second half of the pair the contract is created with. Used only once `tee_key_signature` verifies. */
+            tee_key_hash: string;
+            /**
+             * @description The standard of the wallet contract the key is for.
+             * @enum {string}
+             */
+            standard: "wallet-two-key-ml-dsa-65";
+            /**
+             * @description The root the enclave's key is derived under.
+             * @enum {string}
+             */
+            root: "ckd-bls12-381:0";
+            /** @description The owner scope the key is in, `owner:<account>:<generation>`, as the keystore has it. The owner's page and the agent's SDK check that `<account>` is the wallet's owner. */
+            scope: string;
+            /** @description The registration key of the keystore that answered, `ed25519:<base58>`. Before `tee_key_hash` is used, the owner's page and the agent's SDK ask the keystore DAO (`is_keystore_approved(public_key)` on `dao.outlayer.near`, or `dao.outlayer.testnet`) whether it is an approved keystore's key. */
+            keystore_public_key: string;
+            /** @description The Ed25519 signature by `keystore_public_key`, 64 bytes in hex, over the keystore's statement: the UTF-8 text of seven lines joined by `\n`, with no newline at the end: `OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2`, `dao:<keystore DAO account>`, `scope:<scope>`, `wallet:<wallet id>`, `standard:<standard>`, `root:<root>`, `tee_hash:<tee_key_hash>`. The owner's page and the agent's SDK verify it before they use `tee_key_hash`: the API carries the hash, and a hash other than the keystore's fails the signature. */
+            tee_key_signature: string;
+            /** @description The agent's one-time X-Wing public key, 1216 bytes in standard base64 with padding (1624 characters): what the owner's signature is sealed to. The page seals to it only when its SHA3-256 is `to` of the setup link. */
+            recipient_public_key: string;
+            /** @description What the owner's own Ed25519 key signs (NEP-413). The agent's ML-DSA-65 key is derived from the signature: its 32-byte seed is `HMAC-SHA256(key = "outlayer/agent-key/v2", signature ‖ message)`. The owner's wallet makes the same signature again on request, so whoever is given that signature holds the agent's key. */
+            agent_key_request: {
+                /** @description The message, which names the owner account and the wallet. */
+                message: string;
+                /** @description The NEP-413 recipient: `outlayer-agent-key`. */
+                recipient: string;
+                /** @description The NEP-413 nonce, 32 bytes in base64: the ASCII text `outlayer/agent-key/v2/nonce` padded with zero bytes. It is fixed, so the same request gives the same signature. */
+                nonce_base64: string;
+            };
+            /** @description The wallet contract the wallet has already, or null. Its `agent_public_key` is the key the owner's signature has to make: a signature of another key of the owner makes another agent key, and the funds in this contract do not follow it. */
+            current_contract: components["schemas"]["WalletContractResponse"] | null;
+        };
+        CompleteWalletContractSetupRequest: {
+            /** @description The NEAR account the wallet contract is installed on. */
+            account_id: string;
+            /** @description The agent's ML-DSA-65 public key, 1952 bytes in standard base64 with padding (2604 characters): the page derived it from the owner's signature, and its hash is the first half of the contract's pair. */
+            agent_public_key: string;
+            /** @description The owner's NEP-413 signature of the agent key's message (64 bytes) followed by the Ed25519 public key that made it (32 bytes), sealed with X-Wing to the agent's one-time key (`recipient_public_key`, whose SHA3-256 the setup link carries as `to`), in standard base64 (1644 characters). The coordinator does not read it; it refuses what is not 1233 bytes that start with `0x04`. The sealed bytes are the byte `0x04`, the X-Wing ciphertext (1120 bytes), and the AES-256-GCM ciphertext of the 96 bytes with its 16-byte tag (112 bytes). The AES key is HKDF-SHA256 of the X-Wing shared secret with no salt and the info `outlayer-custody-agent-seal-v1:` followed by the wallet id; the nonce is twelve zero bytes and the additional data is the byte `0x04` followed by `outlayer:wallet-contract:agent-key:<wallet_id>`. The agent verifies the signature over the message it builds itself, checks that the key is a full-access key of the owner account, and derives its key from the signature. */
+            sealed_agent_key: string;
+            /** @description The owner's word on the hand-over: needed when the wallet has a wallet contract, checked whenever it is given. A NEP-413 signature of the text in the operation's description, recipient `outlayer-wallet-contract-setup`, nonce the SHA-256 of the setup's token. */
+            owner_signature?: {
+                /** @description A full-access key of the owner, `ed25519:<base58>`. */
+                public_key: string;
+                /** @description The Ed25519 signature, 64 bytes in standard base64. */
+                signature: string;
+            };
+        };
+        /** @description Where the setup of a wallet contract stands, for the agent that opened it. `account_id` and `agent_public_key` are present when `done` is true, `sealed_agent_key` when `done` is true and `collected` is false; each is absent, not `null`, otherwise. */
+        WalletContractSetupForAgent: {
+            /** @description The wallet the setup is of: what the sealed key is bound to. */
+            wallet_id: string;
+            /** @description Whether the owner has finished: true from the moment the owner's page completed the setup. */
+            done: boolean;
+            /** @description The wallet contract's account. */
+            account_id?: string;
+            /** @description The agent's ML-DSA-65 public key, 1952 bytes in standard base64 with padding (2604 characters), whose hash is the first half of the wallet contract's pair: the agent checks the key it opened against it. */
+            agent_public_key?: string;
+            /** @description The agent's key, sealed to the one-time key the setup was opened with, in base64 (`CompleteWalletContractSetupRequest`). Present until the agent collects it (`POST /wallet/v1/contract/setup/collected`). */
+            sealed_agent_key?: string;
+            /** @description Whether the agent said it stored its key (`POST /wallet/v1/contract/setup/collected`): the sealed key is gone from here since. */
+            collected: boolean;
+        };
+        WalletContractOperationRequest: {
+            /** @description The agent's own id of the operation: 1 to 64 characters of letters, digits, `-` and `_`. Asking again under the same id continues the same operation. */
+            id: string;
+            op: components["schemas"]["WalletContractOp"];
+        };
+        /** @description What the wallet contract is asked to do, named by `kind`. Every amount is a decimal string in the smallest unit: yoctoNEAR for NEAR, the token's own for a token. A token is named by its id inside NEAR Intents, `nep141:<account>`. The wallet contract's policy (`policy_of: wallet_contract`) judges an operation by its kind, as a policy judges the same kind for any wallet; usage is counted in its own purse, never the agent's: under `native` for a `transfer` (its `amount`) and a `call` (its `deposit`), and under the token for the others. */
+        WalletContractOp: {
+            /** @enum {string} */
+            kind: "transfer";
+            /** @description The receiving NEAR account. */
+            to: string;
+            /** @description yoctoNEAR. */
+            amount: string;
+        } | {
+            /** @enum {string} */
+            kind: "call";
+            /** @description The contract called. */
+            to: string;
+            method: string;
+            /** @description The exact bytes of the arguments, in base64. */
+            args_base64: string;
+            /** @description The gas of the call, in gas units. */
+            gas: string;
+            /** @description The attached deposit in yoctoNEAR. */
+            deposit: string;
+        } | {
+            /** @enum {string} */
+            kind: "withdraw";
+            /** @description The receiving NEAR account. */
+            to: string;
+            amount: string;
+            /** @description `nep141:<account>`. */
+            token: string;
+        } | {
+            /** @enum {string} */
+            kind: "intents_transfer";
+            /** @description The receiving account inside NEAR Intents. */
+            to: string;
+            amount: string;
+            token: string;
+        } | {
+            /** @enum {string} */
+            kind: "swap";
+            token_in: string;
+            amount_in: string;
+            token_out: string;
+            /** @description The least amount of `token_out` the quote has to guarantee. */
+            min_out: string;
+        } | {
+            /** @enum {string} */
+            kind: "cross_chain_withdraw";
+            /** @description The receiving address on `chain`. */
+            to: string;
+            amount: string;
+            token: string;
+            /** @description The destination chain, as `WithdrawChain` names it. */
+            chain: string;
+        };
+        /** @description Where an operation of a wallet contract stands. `id`, `status` and `request_hash` are always present; every other field is absent, not `null`, when it does not apply. */
+        WalletContractOperationResponse: {
+            /** @description The agent's own id of the operation. */
+            id: string;
+            /**
+             * @description * `pending_approval` — the policy asks for approvers;
+             *       `approval_id` names the vote. The agent asks again under the
+             *       same `id` once they have voted.
+             *     * `awaiting_signature` — prepared and counted: `message` and
+             *       `tee_half` are present. The agent signs its half and relays.
+             *     * `relayed` — the transaction `tx_hash` was sent and its outcome
+             *       is not recorded yet.
+             *     * `success`, `failed` — the outcome on chain. For a swap or a
+             *       withdrawal to another chain, `success` says the input reached
+             *       1Click's deposit address; `route_status` follows the route.
+             *     * `closed` — ended with nothing sent, for `reason`: the vote was
+             *       rejected or expired, an approval was not used within its 24
+             *       hours, a prepared request was not relayed within its ten minutes, its
+             *       transaction was not on chain fifteen minutes after the request
+             *       was made, the node refused it three times, or it was refused when
+             *       it was prepared after its approval (an approval is used once).
+             * @enum {string}
+             */
+            status: "pending_approval" | "awaiting_signature" | "relayed" | "success" | "failed" | "closed";
+            /** @description The hash of the operation, sha256(canonical_json(op)) in hex: what approvers sign, and what a later request under the same `id` is compared with. It is not the hash of `message`. */
+            request_hash: string;
+            /**
+             * Format: uuid
+             * @description `pending_approval` only: the vote the approvers cast on.
+             */
+            approval_id?: string;
+            /** @description `awaiting_signature` only: the wallet contract's request. The agent checks it is the operation it asked for and signs its half over it. */
+            message?: components["schemas"]["WalletContractRequestMessage"];
+            /** @description `awaiting_signature` only: the enclave's half over `message`. Before it signs its own, the agent holds `public_key` to the enclave's hash in the contract's pair, read from the chain (`w_public_key`), and verifies `signature` under it over the bytes `"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/TEE"` followed by the request's hash, which it computes from `message`. */
+            tee_half?: components["schemas"]["WalletContractHalf"];
+            /** @description From `relayed` on: the transaction that carried the request to the wallet contract. A `closed` operation that was relayed keeps it. */
+            tx_hash?: string;
+            /** @description What the chain answered. `failed`: the chain's failure object. `success`: the call's return value when it is JSON and the relay's own answer carried the outcome; absent otherwise, as for an operation a later read settled. */
+            result?: unknown;
+            /** @description `closed` only: why. */
+            reason?: string;
+            /** @description A swap or a withdrawal to another chain, from `awaiting_signature` on: what 1Click quoted for the input. */
+            quote?: {
+                amount_in: string;
+                amount_out: string;
+                min_amount_out: string;
+                /** @description Until when the quote waits for the input. */
+                deadline?: string | null;
+                /** @description 1Click's estimate of the route's duration, in seconds. */
+                time_estimate?: number | null;
+            };
+            /** @description A swap or a withdrawal to another chain whose input was sent (`success`), on a read: 1Click's status of the route, in its own words. Absent when 1Click did not answer. */
+            route_status?: string;
+        };
+        /** @description A request to a wallet contract: one promise to another account, with one action. Its hash, which both halves are signed over, is `SHA3-256("NEAR_WALLET_CONTRACT/V1" ‖ borsh(request))` in the wallet contract's own Borsh encoding. No answer carries that hash: whoever signs a half computes it from the request. */
+        WalletContractRequestMessage: {
+            /** @description `mainnet` or `testnet`. */
+            chain_id: string;
+            /** @description The wallet contract's account. */
+            signer_id: string;
+            /**
+             * Format: int64
+             * @description The wallet contract accepts a nonce once.
+             */
+            nonce: number;
+            /** @description Nanoseconds since the Unix epoch, a decimal string. The wallet contract accepts the request for ten minutes from this moment. */
+            created_at_ns: string;
+            promise: {
+                /** @description The account the promise goes to. */
+                receiver_id: string;
+                action: {
+                    /** @enum {string} */
+                    action: "transfer";
+                    /** @description yoctoNEAR, a decimal string. */
+                    amount: string;
+                } | {
+                    /** @enum {string} */
+                    action: "function_call";
+                    function_name: string;
+                    /** @description The arguments, in base64. */
+                    args: string;
+                    /** @description yoctoNEAR, a decimal string. */
+                    deposit: string;
+                    /** @description The exact gas of the call, a decimal string. */
+                    gas: string;
+                };
+            };
+        };
+        WalletContractRelayRequest: {
+            /** @description The agent's half over the operation's request: the agent's public key, whose hash is the first half of the contract's pair, and its signature over the bytes `"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/AGENT"` followed by the request's hash. */
+            agent_half: components["schemas"]["WalletContractHalf"];
+        };
+        /** @description One key's half of the two signatures a wallet contract's request needs: an ML-DSA-65 public key and its signature over a role prefix (`NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/AGENT` for the agent, `NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/TEE` for the enclave) followed by the 32-byte canonical hash of the request (`WalletContractRequestMessage`). The signature is pure ML-DSA-65 (FIPS 204) with an empty context, randomized (hedged) or deterministic. The wallet contract holds the hash of each key, so a half counts only when its `public_key` hashes to the role's half of the contract's pair. */
+        WalletContractHalf: {
+            /** @description The ML-DSA-65 public key, 1952 bytes in standard base64 with padding (2604 characters). */
+            public_key: string;
+            /** @description The ML-DSA-65 signature, 3309 bytes in standard base64 with padding (4412 characters). */
+            signature: string;
+        };
     };
     responses: {
         /** @description The inbox refused; branch on `reason` */
@@ -5805,8 +6834,25 @@ export interface components {
                 "application/json": components["schemas"]["OnChainTxFailedError"];
             };
         };
+        /** @description `invalid_signature`: the request is not signed by the agent's key of the wallet contract `x-agent-account` names, or its timestamp is not within 120 seconds of the server's clock. The answer is the same for an account that is no wallet's wallet contract. */
+        AgentSignatureRefused: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "error": "invalid_signature",
+                 *       "message": "the request is not signed by the agent's key of this wallet contract, or its timestamp is not the current time"
+                 *     }
+                 */
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
     };
     parameters: {
+        /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+        OwnerWalletId: string;
         /** @description A task's id — 1 to 80 of `a-z`, `0-9` and `-`. */
         TaskId: string;
         /**
@@ -5872,6 +6918,8 @@ export interface components {
          *     that list it), and is accepted and changes nothing elsewhere.
          */
         AnswerWithin: number;
+        /** @description The agent's own id of the operation, as it was asked for. */
+        WalletContractOperationId: string;
     };
     requestBodies: never;
     headers: never;
@@ -5984,7 +7032,10 @@ export interface operations {
     listTokens: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -9117,7 +10168,10 @@ export interface operations {
     getRequest: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path: {
                 id: string;
             };
@@ -9139,10 +10193,64 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
-    getPolicy: {
+    listOwnerWallets: {
         parameters: {
             query?: never;
             header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The owner's wallets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        account: string;
+                        /** @description The owner's current generation; null for an account not registered for an exit. */
+                        generation: number | null;
+                        wallets: {
+                            wallet_id: string;
+                            /** @description The wallet's NEAR account (64 hex); its working account when it has a wallet contract. */
+                            account: string | null;
+                            generation: number;
+                            current: boolean;
+                            wallet_contract: string | null;
+                            /** @description Whether OutLayer holds the agent's policy (`policy_of: agent`). */
+                            policy: boolean;
+                            /** @description The key the wallet contract's policy (`policy_of: wallet_contract`) is stored under on chain, `ed25519:<hex>`; null for a wallet with no wallet contract, or when it could not be read this time — ask again. */
+                            contract_policy_pubkey: string | null;
+                            /** @description Whether OutLayer holds the wallet contract's policy, as `policy` says of the agent's; null for a wallet with no wallet contract. */
+                            contract_policy: boolean | null;
+                        }[];
+                    };
+                };
+            };
+            /** @description `session_required` or `session_replaced`. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getPolicy: {
+        parameters: {
+            query?: {
+                /** @description Which of the wallet's policies to read (`PolicyOf`): `agent` (absent) or `wallet_contract`, for a wallet that has a wallet contract. */
+                of?: components["schemas"]["PolicyOf"];
+            };
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -9157,6 +10265,7 @@ export interface operations {
                     "application/json": components["schemas"]["PolicyResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalError"];
         };
@@ -9164,7 +10273,10 @@ export interface operations {
     encryptPolicy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -9191,7 +10303,10 @@ export interface operations {
     signPolicy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -9208,6 +10323,45 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SignPolicyResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description `conflict`: three changes of this policy over the version in force already wait for its approvers from the same kind of asker. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    openPolicy: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Under the owner's session (`OwnerSession`): the wallet the request is for, one whose scope is `owner:<the session's account>:<its current generation>`. Any other wallet is `403 not_wallet_owner`, a wallet of a generation the owner left `409 conflict`. Not sent with the wallet's own key. */
+                "X-Wallet-Id"?: components["parameters"]["OwnerWalletId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description The plaintext and the keystore's statement */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenPolicyResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -9415,7 +10569,8 @@ export interface operations {
              * @description `already_approved`: this account has already voted on this
              *     approval, approve or reject. One vote per account.
              *     `conflict`: the approval is no longer pending (approved, rejected
-             *     or expired); the message names its state. Stop; do not retry.
+             *     or expired) or its `valid_until` has passed; the message names its
+             *     state. Stop; do not retry.
              */
             409: {
                 headers: {
@@ -9502,7 +10657,8 @@ export interface operations {
              *     approval. One vote per account; a repeated NO vote is answered
              *     `200` (see above).
              *     `conflict`: the approval is no longer pending (approved, rejected
-             *     or expired); the message names its state. Stop; do not retry.
+             *     or expired) or its `valid_until` has passed; the message names its
+             *     state. Stop; do not retry.
              */
             409: {
                 headers: {
@@ -10214,7 +11370,10 @@ export interface operations {
             };
             /**
              * @description The call did not finish inside the synchronous window and has been
-             *     settled as failed. Terminal — send it as `async` and poll instead.
+             *     settled as failed: charged its compute budget if a worker had
+             *     started it, nothing if none had, never the operation's fee, and any
+             *     attached deposit returned. `error` says which of the two it was.
+             *     Terminal — send long work as `async` and poll instead.
              */
             408: {
                 headers: {
@@ -10229,7 +11388,8 @@ export interface operations {
              *     `use_bound_identity`, and there is none to run as: either the paying
              *     key names no wallet (`terminal: true`), or the wallet has no ACTIVE
              *     binding (`terminal: false` — a pending or revoked binding authorizes
-             *     nothing, and one that activates later makes the same call work).
+             *     nothing, and one that activates later makes the same call work) and
+             *     no wallet contract (On-chain custody).
              *
              *     Refused before the call is priced or charged, and never answered by
              *     running the job under the caller's own name: which account the guest
@@ -10250,7 +11410,9 @@ export interface operations {
              *     * `call_already_in_flight` — an ALLOWANCE runs one call at a time
              *       (a sponsored key: as many as its code's `max_parallel`).
              *       **`terminal: false`**: it clears by itself when the call in flight
-             *       finishes, so the move is to wait, or to fund the key (money is not
+             *       finishes or its window ends — a synchronous call's 90 seconds,
+             *       whether or not its caller stayed connected — so the move is to
+             *       wait, or to fund the key (money is not
              *       limited this way, and a funded key answers both at once);
              *     * `operation_limit_reached` — a connector's own ceiling on one
              *       operation (a technical cap against a loop), with `limit`,
@@ -10347,7 +11509,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            /** @description No call has this id; `reason` is `call_not_found`. */
+            /** @description No call with this id was made by this key or this wallet; `reason` is `call_not_found`. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -11138,6 +12300,684 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    getWalletContractKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The key */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "tee_key_hash": "da5c8e0e57b15ab57e0f91ab396a0754b27786676dd582ebe32197cd4f6ac992",
+                     *       "standard": "wallet-two-key-ml-dsa-65",
+                     *       "root": "ckd-bls12-381:0",
+                     *       "scope": "owner:alice.near:1",
+                     *       "keystore_public_key": "ed25519:FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z",
+                     *       "tee_key_signature": "5204a6370675c2478cdeb4f1d8e55707f9bfc912f2ab66301ef75148ac3687bed1b037e1828587a88c6d038fcd6318569160aa0cf7ea2fabd4b3385f22a6be0c"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractKeyResponse"];
+                };
+            };
+            /** @description `bad_request`: the wallet has no owner. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getWalletContract: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The wallet contract */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "account_id": "trader.alice.near",
+                     *       "agent_public_key": "DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…",
+                     *       "agent_key_hash": "ced649c035b7743ac371cb48ae1f46980c1ab76ad097d903c5ef798b71e7a382",
+                     *       "root": "ckd-bls12-381:0",
+                     *       "contract_policy_pubkey": "ed25519:5c7a0f3e9b1d2c4a6e8f00112233445566778899aabbccddeeff001122334455"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description `request_not_found`: the wallet has no wallet contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    putWalletContract: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "account_id": "trader.alice.near",
+                 *       "agent_public_key": "DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…"
+                 *     }
+                 */
+                "application/json": components["schemas"]["PutWalletContractRequest"];
+            };
+        };
+        responses: {
+            /** @description The wallet contract is recorded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "account_id": "trader.alice.near",
+                     *       "agent_public_key": "DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…",
+                     *       "agent_key_hash": "ced649c035b7743ac371cb48ae1f46980c1ab76ad097d903c5ef798b71e7a382",
+                     *       "root": "ckd-bls12-381:0"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractResponse"];
+                };
+            };
+            /** @description `bad_request`: the wallet has no owner; `agent_public_key` is not 1952 bytes in base64 with padding; `account_id` is not a NEAR account id; the account does not answer `w_public_key` with a pair of key hashes (the two-key wallet contract is not installed on it); the pair's second half is not this wallet's `tee_key_hash`; or the hash of `agent_public_key` is not the pair's first half. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description `conflict`: the account is the wallet contract of another wallet; or the wallet has a wallet contract and the account is another one, which only a setup its owner finishes changes. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `chain_refused`: a read of the chain answered with an error in place of a value. Not retried. An account that does not exist, runs no contract or has no `w_public_key` method is `400 bad_request`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getWalletContractSetup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where the setup stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WalletContractSetupForAgent"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description `request_not_found`: the wallet has opened no setup, or its owner did not finish the one it opened within the token's 24 hours. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `conflict`: the setup was finished more than 24 hours ago and its sealed key was not collected, so it is gone. Open a new setup and give the owner its link. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    openWalletContractSetup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "recipient_public_key": "mhel70YRYvp0QqEDQ2EPZNgoPSA33DYEt+APQOocG1IC…"
+                 *     }
+                 */
+                "application/json": components["schemas"]["OpenWalletContractSetupRequest"];
+            };
+        };
+        responses: {
+            /** @description The setup is open */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "token": "3f1c9a52d47b08e6a1905cbd72e4f83169d0ab5ce7f214683b9da0c5e1f7428d",
+                     *       "expires_at": "2026-11-27T12:00:00Z"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["OpenWalletContractSetupResponse"];
+                };
+            };
+            /** @description `bad_request`: the wallet has no owner, or `recipient_public_key` is not 1216 bytes in base64 with padding. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    markWalletContractSetupCollected: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setup, collected */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "wallet_id": "9c3c9e10-1c1f-4f5e-9c4a-1d7b9a8f3c20",
+                     *       "done": true,
+                     *       "account_id": "trader.alice.near",
+                     *       "agent_public_key": "DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…",
+                     *       "collected": true
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractSetupForAgent"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description `conflict`: the wallet has no finished setup to collect: its owner has not completed one. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    getWalletContractSetupForOwner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setup */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "wallet_id": "9c3c9e10-1c1f-4f5e-9c4a-1d7b9a8f3c20",
+                     *       "owner": "alice.near",
+                     *       "tee_key_hash": "da5c8e0e57b15ab57e0f91ab396a0754b27786676dd582ebe32197cd4f6ac992",
+                     *       "standard": "wallet-two-key-ml-dsa-65",
+                     *       "root": "ckd-bls12-381:0",
+                     *       "scope": "owner:alice.near:1",
+                     *       "keystore_public_key": "ed25519:FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z",
+                     *       "tee_key_signature": "5204a6370675c2478cdeb4f1d8e55707f9bfc912f2ab66301ef75148ac3687bed1b037e1828587a88c6d038fcd6318569160aa0cf7ea2fabd4b3385f22a6be0c",
+                     *       "recipient_public_key": "mhel70YRYvp0QqEDQ2EPZNgoPSA33DYEt+APQOocG1IC…",
+                     *       "agent_key_request": {
+                     *         "message": "This signature is the key of your OutLayer agent. Sign it only on app.outlayer.ai, when you set up or recover an agent.\nOwner: alice.near\nWallet: 9c3c9e10-1c1f-4f5e-9c4a-1d7b9a8f3c20",
+                     *         "recipient": "outlayer-agent-key",
+                     *         "nonce_base64": "b3V0bGF5ZXIvYWdlbnQta2V5L3YyL25vbmNlAAAAAAA="
+                     *       },
+                     *       "current_contract": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractSetupForOwner"];
+                };
+            };
+            /** @description `request_not_found`: the token opens no setup: it is unknown, has expired, or was replaced by a newer one. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `conflict`: the token's setup is finished already. Whoever did not finish it asks the agent for a new link: a new setup replaces the account named here. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    completeWalletContractSetup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "account_id": "trader.alice.near",
+                 *       "agent_public_key": "DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…",
+                 *       "sealed_agent_key": "B…"
+                 *     }
+                 */
+                "application/json": components["schemas"]["CompleteWalletContractSetupRequest"];
+            };
+        };
+        responses: {
+            /** @description The wallet contract is recorded and the sealed key is left for the agent */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "account_id": "trader.alice.near",
+                     *       "agent_public_key": "DMFtX02UcLWQxQl2+x0DIao3ARR7iYstl5ZNC/djIiGi…",
+                     *       "agent_key_hash": "ced649c035b7743ac371cb48ae1f46980c1ab76ad097d903c5ef798b71e7a382",
+                     *       "root": "ckd-bls12-381:0"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractResponse"];
+                };
+            };
+            /** @description `bad_request`: `sealed_agent_key` is not base64 of 1233 bytes (1644 characters) that start with the byte `0x04`; `agent_public_key` is not 1952 bytes in base64 with padding; `account_id` is not a NEAR account id, or is none of the owner's account, a sub-account of it, and the `0s` address of a fresh wallet contract, on a build the keystore DAO approved, of the pair the account holds; the account does not answer `w_public_key` with a pair of key hashes (the two-key wallet contract is not installed on it); the pair's second half is not this wallet's `tee_key_hash`; or the hash of `agent_public_key` is not the pair's first half. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `invalid_signature`: the wallet has a wallet contract and no `owner_signature` was given; or `owner_signature` is not a NEP-413 signature of this hand-over in this setup, or its key is not a full-access key of the owner. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `request_not_found`: the token opens no setup: it is unknown, has expired, or was replaced by a newer one. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `conflict`: the account is the wallet contract of another wallet; or the token's setup is finished already (whoever holds the link and did not finish it asks the agent for a new one). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `chain_refused`: a read of the chain answered with an error in place of a value. Not retried. An account that does not exist, runs no contract or has no `w_public_key` method is `400 bad_request`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listWalletContractOperations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The operations under way */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        operations: components["schemas"]["WalletContractOperationResponse"][];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["AgentSignatureRefused"];
+            /** @description `conflict`: the request's nonce was already taken; sign the request again with another nonce. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    askWalletContractOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WalletContractOperationRequest"];
+            };
+        };
+        responses: {
+            /** @description Where the operation stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WalletContractOperationResponse"];
+                };
+            };
+            /** @description `bad_request`: a signature header is missing or malformed, the body is not an operation, `id` is not 1 to 64 characters of letters, digits, `-` and `_`, the kind is not one a wallet contract does, or a `call`'s `args_base64` is longer than 65,536 characters. `insufficient_balance`: a swap or a withdrawal to another chain sends more than the wallet contract holds of the token inside NEAR Intents (checked before any quote). For a swap or a withdrawal to another chain also what 1Click answers to the quote: `below_min_amount_out` (the quote guarantees less than `min_out`; the body carries `min_amount_out` and `quoted_min_amount_out`), `upstream_rejected`, `no_liquidity`, `unsupported_token`, `unsupported_chain`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["AgentSignatureRefused"];
+            /** @description `policy_denied`: the wallet contract's own policy (`policy_of: wallet_contract`), or the enclave judging the same operation again, refuses it, or that policy was stored by an account other than the wallet's owner; `message` says why. `wallet_frozen`: the wallet contract's policy is frozen, by the owner's `freeze_wallet` of its entry (`contract_policy_pubkey`) or by its own `frozen`. Each policy has its own freeze: a freeze of the agent's entry alone stops the working account and leaves this route running. To stop both, the owner sends one `freeze_wallet` action per key in one transaction (the site's freeze on Wallets does). Under a lock, the wallet contract's approvers lift its freeze with a policy write carrying `unfreeze` and `policy_of: wallet_contract`. `wallet_contract_refused`: the enclave does not serve the account as this wallet's wallet contract (no approved build, an extension, signatures switched off, or a pair that is not this wallet's); `message` says which. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `conflict`: the request's nonce was already taken (sign the request again with another nonce), or the `id` was used for another content, or 20 operations of this wallet already wait for the approvers. `operation_waiting`: another operation of this wallet was prepared, did not succeed and is within its time; `waiting_operation_id` names it (`OperationWaitingResponse`). `wallet_busy`: another operation is using this wallet, one of its working account included: the lock is the wallet's, across both policies (`WalletBusyResponse`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"] | components["schemas"]["OperationWaitingResponse"] | components["schemas"]["WalletBusyResponse"];
+                };
+            };
+            /** @description `operation_limit_reached`: the wallet's counted ceiling on operations (`OperationLimitReachedResponse`). `rate_limited`: too many quotes for this wallet; try later. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationLimitReachedResponse"] | components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getWalletContractOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The agent's own id of the operation, as it was asked for. */
+                id: components["parameters"]["WalletContractOperationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where the operation stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WalletContractOperationResponse"];
+                };
+            };
+            /** @description `bad_request`: a signature header is missing or malformed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["AgentSignatureRefused"];
+            /** @description `request_not_found`: this wallet contract has no operation under `id`. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `conflict`: the request's nonce was already taken; sign the request again with another nonce. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    relayWalletContractOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The agent's own id of the operation, as it was asked for. */
+                id: components["parameters"]["WalletContractOperationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "agent_half": {
+                 *         "public_key": "SGg9kZeOMes93biwRzSC0riKX2JZSf2PWKVh5pa9TCfQ…",
+                 *         "signature": "dwb7TQcAigsGiQiXASJQqXkkrovFwB5ElC75GFCR6MDY…"
+                 *       }
+                 *     }
+                 */
+                "application/json": components["schemas"]["WalletContractRelayRequest"];
+            };
+        };
+        responses: {
+            /** @description Where the operation stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "id": "pay-2026-11-26-1",
+                     *       "status": "success",
+                     *       "request_hash": "265c98d9f330442baf2801d3eab6ac9354f899ee88daed42d1ff6f19a4f666b1",
+                     *       "tx_hash": "8fK3…"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["WalletContractOperationResponse"];
+                };
+            };
+            /** @description `bad_request`: a signature header is missing or malformed, the body is not `{"agent_half": {"public_key": ..., "signature": ...}}`, or `public_key` is not 1952 bytes, or `signature` not 3309 bytes, in base64 with padding. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `invalid_signature`: the request is not signed by the agent's key (see `AgentSignatureRefused`), or `agent_half` is not the half of the agent's key of this wallet contract over this operation's request. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `wallet_underfunded`: the wallet's working account cannot pay the relaying transaction. The operation still waits for its half; top the account up and relay again. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `wallet_contract_refused`: the account is no longer served as this wallet's wallet contract (its build was taken off the list, it has an extension, or signatures are off). The relay judges no policy and no freeze. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `request_not_found`: this wallet contract has no operation under `id`. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description `conflict`: the request's nonce was already taken. `wallet_busy`: another operation is using this wallet (`WalletBusyResponse`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"] | components["schemas"]["WalletBusyResponse"];
+                };
+            };
+            /** @description `tx_rejected_by_node`: the node did not take the relaying transaction. The operation still waits for its half; after three such refusals it is `closed`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
 }

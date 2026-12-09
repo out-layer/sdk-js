@@ -11,7 +11,9 @@ With an `approval.threshold` in the policy, every operation that moves funds wai
 
 One rule makes an operation wait that would otherwise be refused: under an address whitelist with `rules.addresses.unlisted: 'ask'`, a payment to an address off the list answers `pending_approval` instead of `policy_denied`, however small its amount. Asked about: `transfer`, `withdraw`, `intents_transfer`, `cross_chain_withdraw` (each still held to its type, the limits and, for the last, its capability). Refused either way: `call`, `delete`, `limit_order`, `intents_storage_deposit`, `confidential`.
 
-An approval never raises a limit: an amount above `rules.limits` is refused, approved or not.
+An approval never raises a limit: an amount above `rules.limits` is refused, approved or not. A payment on NEAR to an exempt address (`rules.recipients`, [policy.md](policy.md)) never waits.
+
+A wallet with a wallet contract has two policies ([policy.md](policy.md), "Two policies"), and an approval is decided by the one the operation falls under: an operation of the wallet contract (type `wallet_contract`) and a change of the wallet contract's policy by the wallet contract's policy and its approvers; everything else by the agent's. The approval's detail names it (`policy_of`), and its `wallet_pubkey` — the key every vote names — is that policy's key, so a vote cast on one policy's approval releases nothing under the other.
 
 When that happens, the action's response carries `status: 'pending_approval'` and an `approval_id`:
 
@@ -42,14 +44,16 @@ for (const a of approvals) {
 
 ## Approving
 
-Approvers sign a NEP-413 message of the form `approve:{approval_id}:{wallet_pubkey}:{request_hash}` with their NEAR wallet (`wallet_pubkey` and `request_hash` come from the approval's detail). The signature is sent in the request body — **no API key required** (the signature itself is the auth).
+Approvers sign a NEP-413 message of the form `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}` with their NEAR wallet (`wallet_pubkey`, `request_hash` and `valid_until` come from the approval's detail). `valid_until` is the approval's end in unix seconds: the keystore counts no vote after it, so a vote cannot be used once its approval has ended. For a `policy_update`, also check that its `version` is the one the contract stores next (`get_wallet_policy` version plus one): a vote for another version is a vote on another state of the wallet. Before signing, check that `valid_until` is the approval's `expires_at` in whole seconds, after now and at most 24 hours (plus 5 minutes) ahead: an end further away is not one an approval has, and a vote for it could be held back and used later. The signature is sent in the request body — **no API key required** (the signature itself is the auth).
+
+`approvalVoteText` builds that text and makes those checks on `valid_until`; it throws when one fails.
 
 ```ts
-import { OutlayerClient } from '@outlayer/sdk';
-import { signMessage } from 'near-api-js/lib/utils'; // or your preferred signer
+import { OutlayerClient, approvalVoteText } from '@outlayer/sdk';
 
-// 1. Build the NEP-413 message
-const message = `approve:${approval.approval_id}:${approval.wallet_pubkey}:${approval.request_hash}`;
+// 1. Build the NEP-413 message from the approval's detail
+const detail = await client.approvals.detail(approval.approval_id);
+const message = approvalVoteText('approve', detail); // throws on an end the approval cannot have
 const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 // 2. Sign with the approver's NEAR key (in browser: use NEAR Wallet Selector; in Node: keystore)
@@ -72,9 +76,11 @@ if (response.status === 'approved') {
 
 When the approval count reaches `required`, the original action auto-executes. The next `getRequest(approval.request_id)` call returns the actual result.
 
+Two kinds of approval execute nothing by themselves. A `policy_update` (a change to a locked policy) puts the signature on `requests.get(request_id)`, and the owner sends `store_wallet_policy` with it before its `valid_until`, at most one day after the approval's end. A `wallet_contract` approval starts nothing: the agent asks again under the same id.
+
 ## Rejecting
 
-Same pattern, with an optional `reason`:
+Same pattern, over `approvalVoteText('reject', detail)`, with an optional `reason`:
 
 ```ts
 await client.approvals.reject(approval.approval_id, {
@@ -85,11 +91,12 @@ await client.approvals.reject(approval.approval_id, {
 }, 'destination not recognized');
 ```
 
-A single rejection from any approver doesn't immediately kill the request — the policy can configure that behavior. By default, the request stays open until either the threshold is met, all approvers reject, or it expires.
+A single valid rejection from any approver the policy lists vetoes the request: it is not carried out.
 
 ## Browser integration: NEAR Wallet Selector
 
 ```ts
+import { approvalVoteText } from '@outlayer/sdk';
 import { setupWalletSelector } from '@near-wallet-selector/core';
 import { setupMyNearWallet } from '@near-wallet-selector/my-near-wallet';
 
@@ -101,8 +108,8 @@ const selector = await setupWalletSelector({
 // User connects their wallet
 const wallet = await selector.wallet();
 
-// Sign the NEP-413 message
-const message = `approve:${approvalId}:${walletPubkey}:${requestHash}`;
+// Sign the NEP-413 message, built from the approval's detail (throws on an end it cannot have)
+const message = approvalVoteText('approve', await client.approvals.detail(approvalId));
 const nonce = ...; // 32 random bytes, base64
 const signed = await wallet.signMessage({
   message,
@@ -122,14 +129,14 @@ await client.approvals.approve(approvalId, {
 
 | Who | Approve operations | Change the policy | Freeze the wallet |
 |---|---|---|---|
-| The policy's owner — the NEAR account that stored it | only if also listed as an approver | yes; under `approval.locked`, only with the approvers' quorum | yes |
+| The policy's owner — the NEAR account that stored it | only if also listed as an approver, and never under `approval.locked` | yes; under `approval.locked`, only with the approvers' quorum | yes |
 | An approver — any account in `approval.approvers` | yes | votes on a change to a locked policy | no |
 
 All approvers are equal. An approver entry may carry a `role` (`admin`, `signer`); it is a label stored with the policy and nothing reads it — a `signer` votes on a change to a locked policy exactly as an `admin` does. To keep someone out of policy changes, do not list them as an approver of a locked policy.
 
 ## Expiration
 
-Pending approvals expire after a default window (currently 24h, surface in `expires_at`). After expiry, the action transitions to `failed` and approvers can no longer sign for it. The agent must re-submit.
+Pending approvals expire after 24 hours (`expires_at`). After expiry, the action transitions to `failed` and approvers can no longer sign for it. The agent must re-submit.
 
 ## Common patterns
 

@@ -8,7 +8,7 @@ TypeScript SDK for **OutLayer Agent Custody** — multi-chain wallets for AI age
 
 If you've used Steward.fi or similar AI-agent wallet infra, you know the shape: API key in, signed transactions out. OutLayer keeps that shape but moves the trust root:
 
-- **Keys live in a TEE** (Intel Trust Domain Extensions on Phala Cloud). The infrastructure operator cannot extract them.
+- **Keys live in a TEE** (Intel TDX), attested with Intel DCAP. The infrastructure operator cannot extract them.
 - **Policy is enforced inside the TEE**, before signing, against an encrypted policy stored on the NEAR blockchain.
 - **Sovereign exit** is available: a wallet's owner can permissionlessly leave with its keys even if OutLayer shuts down. Two ways: the **owner exit** — a NEAR account registers once, the agent asks for the wallet with `OutlayerClient.createExitLink()`, no contract to deploy — and a **vault** of your own, which takes the secrets out too. See [leaving OutLayer](https://app.outlayer.ai/docs/leaving).
 - **Multi-chain wallets** (NEAR, Ethereum, Solana, Bitcoin) with deterministic address derivation and gasless cross-chain transfers via NEAR Intents.
@@ -27,12 +27,13 @@ Requires Node 18+ (uses native `fetch` and `crypto.randomUUID`). Works in the br
 import { OutlayerClient } from '@outlayer/sdk';
 
 // 1. Register an anonymous wallet. The API key is shown ONCE — save it.
-const { apiKey, walletId, handoffUrl } = await OutlayerClient.register();
-console.log('API key:', apiKey);
-console.log('Set up policy:', handoffUrl);
+const { api_key, handoff_url } = await OutlayerClient.register();
+if (!api_key) throw new Error('an anonymous registration answers its api_key');
+console.log('API key:', api_key);
+console.log('Set up policy:', handoff_url);
 
 // 2. Use the wallet
-const client = new OutlayerClient({ apiKey });
+const client = new OutlayerClient({ apiKey: api_key });
 
 const addr = await client.getAddress('near');
 console.log('NEAR address:', addr.address);
@@ -55,7 +56,7 @@ if (result.status === 'pending_approval') {
 }
 ```
 
-That's the whole flow. The wallet has no policy yet, so withdraws are unrestricted; visit `handoffUrl` in a browser to set spending limits, allowlists, and multisig.
+That's the whole flow. The wallet has no policy yet, so withdraws are unrestricted; visit `handoff_url` in a browser to set spending limits, allowlists, and multisig.
 
 ## What's in the SDK
 
@@ -82,6 +83,8 @@ That's the whole flow. The wallet has no policy yet, so withdraws are unrestrict
 | `client.claimTrialKey()` | The wallet's trial: a nonce-0 payment key for connector calls in its first week |
 | `client.redeemSponsorCode(code)` | Redeem a sponsor code (`spn_…`): a subscription on the nonce-0 key, paid by the sponsor |
 | `client.getPaymentKey()` | The nonce-0 key derived again — send it as `X-Payment-Key`; nothing to store |
+| `client.getWalletContractKey()` / `client.putWalletContract(account, agentPublicKey)` / `client.getWalletContract()` | On-chain custody: name the wallet contract of a wallet ([see below](#on-chain-custody)) |
+| `AgentKey` / `WalletContract` | On-chain custody: run the wallet contract's operations under the agent's own post-quantum (ML-DSA-65) signature |
 | `client.getRequest(id)` | Status of an async operation |
 | `client.listRequests({...})` | List recent operations |
 | `client.policy.*` | Policy lifecycle (encrypt → sign → store) |
@@ -149,6 +152,324 @@ operator, auditors, and law enforcement with a warrant can still read
 confidential state. See the
 [full agent integration guide](https://github.com/out-layer/coordinator/blob/main/docs/CONFIDENTIAL_INTENTS.md)
 for the mental model, threat model, and privacy recipes.
+
+## On-chain custody
+
+An agent with on-chain custody keeps its main balance in a **wallet contract**:
+a NEAR account that runs the `wallet-two-key-ml-dsa-65` variant of the NEAR
+Intents wallet contract. The wallet contract executes a request only under two
+signatures, one by the agent's own key and one by a key in OutLayer's enclave,
+which signs only an operation the wallet contract's own policy allows
+(`policy_of: 'wallet_contract'`, apart from the working account's: see
+[docs/policy.md](docs/policy.md), "Two policies"). Both keys are
+ML-DSA-65 (FIPS 204). The contract holds the hash of each public key; a
+signature travels with its key.
+
+Every move out of an agent's wallet contract needs a post-quantum (ML-DSA-65)
+signature of the agent's key; a quantum computer that breaks the enclave's key
+still moves nothing. This holds for a wallet contract on an account with no
+access key (a `0s` account, or a sub-account the setup made), while the owner's signature the agent's key comes from has not
+leaked and the agent's seed is kept outside OutLayer. For a swap and a
+withdrawal to another chain the destination is 1Click's deposit address, read
+over TLS, which is not post-quantum: an attacker who breaks that connection
+and the enclave's key can have the agent sign a move to an address of their
+own.
+
+The enclave's key is derived under a root (`ckd-bls12-381:0`) a quantum
+computer can compute, which is why the agent's signature is the one that
+holds. The agent's key comes from one Ed25519 signature of the owner's, and a
+quantum computer that recovers the owner's private scalar from the public key
+still cannot make that signature again: its `R` comes from the second half of
+SHA-512 of the owner's seed (RFC 8032), which the scalar does not give, and a
+signature forged with another `R` makes another key, whose hash the wallet
+contract does not hold.
+
+The wallet behind `OutlayerClient` keeps its key in the enclave (TEE custody).
+The two serve different needs, and an agent with on-chain custody uses both:
+the wallet contract holds the main balance, and the wallet is the separate
+account where the agent keeps what it works with and which pays the gas of
+relaying. What on-chain custody adds is that the chain itself requires both
+signatures for every move out of the wallet contract. What it costs is a NEAR
+transaction and its gas per move, and a signature made on the agent's side.
+
+### Setting it up
+
+For a wallet with an owner: the wallet an owner created through an exit
+link. The agent asks for the link, the owner finishes it on
+`https://app.outlayer.ai/exit?link=<link>`, and the wallet answers to the
+link's `api_key` from then on:
+
+```ts
+import { OutlayerClient } from '@outlayer/sdk';
+
+const { api_key, link } = await OutlayerClient.createExitLink();
+// Give https://app.outlayer.ai/exit?link=<link> to the owner; save api_key.
+const wallet = new OutlayerClient({ apiKey: api_key });
+// 401 until the owner has finished the link; then the wallet's id
+const { wallet_id: walletId } = await wallet.getAddress('near');
+```
+
+The agent then opens a setup and hands its owner a link; the owner installs
+the wallet contract on the page behind it and leaves the agent its key.
+
+```ts
+import { collectSetup, dropSealedKey, openSetup } from '@outlayer/sdk';
+
+const options = {
+  apiKey: api_key,
+  // the wallet's owner account, from the agent's operator or configuration:
+  // never from an API answer
+  owner: 'alice.near',
+  // the agent's wallet id, from GET /wallet/v1/address under the wallet's own
+  // key (above): never from an API answer about the setup
+  walletId,
+  // network: 'testnet', // or OUTLAYER_NETWORK=testnet in the environment
+};
+const setup = await openSetup(options);
+// Give setup.url to the wallet's owner. Keep setup.key in memory, or save it (below).
+
+const collected = await collectSetup(options, setup.key);
+// null while the owner has not finished; then:
+// { account, key, seed, teeKeyHash, sealedKeyDropped }: the wallet contract's
+// account, the agent's key, its 32-byte seed, the hash of the enclave's
+// public key of the pair, and whether the API dropped the sealed key. Store
+// teeKeyHash beside the account: WalletContract needs both.
+```
+
+An agent that does not live until its owner has finished saves the one-time
+key and makes it again to collect:
+
+```ts
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { SetupKey, collectSetup } from '@outlayer/sdk';
+
+// after openSetup: `outlayer-setup-key-v1:` and 32 bytes in hex
+await writeFile(setupKeyPath, setup.key.exportSecret(), { mode: 0o600 });
+
+// in a later run
+const key = SetupKey.importSecret(await readFile(setupKeyPath, 'utf8'));
+const collected = await collectSetup(
+  {
+    ...options,
+    store: async ({ account, seed, teeKeyHash }) => saveAgentKey(account, seed, teeKeyHash),
+  },
+  key,
+);
+// null while the owner has not finished: keep the file and try again later.
+// Once collected, the seed is stored and the file has served its purpose:
+if (collected) await rm(setupKeyPath);
+```
+
+The saved key opens the owner's signature the agent's key comes from: keep it
+as the seed is kept (a file of mode 600, outside any repository, out of
+logs), and delete it after the collect. It opens this one setup only, and
+nothing once the setup was collected or has expired. `importSecret` refuses
+any text `exportSecret` did not write, a truncated one included.
+
+`seed` is the agent's secret, raw: whoever reads those 32 bytes holds the
+agent's key. Store it where the agent keeps its secrets, outside OutLayer,
+keep it out of logs, and make the key again with `AgentKey.fromSeed(seed)`.
+An `AgentKey` and a `SetupKey` keep their secrets in private fields:
+`JSON.stringify`, `console.log` and a property listing show their public
+parts only; `exportSecret()` is the one way a `SetupKey`'s secret leaves it. The key comes from one signature of the owner's own key, so the
+owner can derive it again.
+
+The API keeps the sealed key until the agent says it stored its own, and
+`collectSetup` by itself drops nothing. Pass `store` to do both in one step:
+
+```ts
+const collected = await collectSetup(
+  {
+    ...options,
+    // called once everything is verified; store the seed and read it back
+    store: async ({ account, seed, teeKeyHash }) => saveAgentKey(account, seed, teeKeyHash),
+  },
+  setup.key,
+);
+if (collected && !collected.sealedKeyDropped) {
+  // the seed is stored; only the drop failed (collected.dropError): try it again
+  await dropSealedKey(options, setup.key);
+}
+```
+
+Once `store` has returned, `collectSetup` tells the API to drop the sealed key
+(`POST /wallet/v1/contract/setup/collected`) and destroys the one-time key;
+when `store` throws, the sealed key stays and the setup is collected again. A
+drop that fails after `store` returned loses nothing: `collectSetup` still
+returns the key, with `sealedKeyDropped: false` and the error in `dropError`.
+Without `store`, store the seed yourself and then call
+`dropSealedKey(options, setup.key)`, which also destroys the one-time key
+(`setup.key.destroy()` does that alone). The API drops an uncollected sealed
+key 24 hours after the owner finished; a setup whose sealed key was dropped,
+or that expired, is not collected again: the agent opens a new setup and gives
+its owner the new link.
+
+The agent's one-time key of a setup is an X-Wing key (ML-KEM-768 with X25519).
+The API takes its public key; the link carries its SHA3-256
+(`#to=<hash>&setup=<token>`), and the owner's page seals only to a key that
+hashes to the `to` of the link, never to one the API names by itself. What it
+seals is the owner's NEP-413 signature and the key that made it, not the
+agent's key: anyone who knows the one-time public key can seal to it, so the
+agent derives its key itself. `collectSetup` verifies the signature over the
+message it builds from `owner` and `walletId` (both the agent's own, and a
+setup the API names for another wallet is refused), reads through a NEAR RPC (FastNEAR's by
+default; option `rpcUrl`, never the API) that the key is a full-access key of
+`owner`, and derives the agent's key as the page does. It takes the hash of
+the enclave's key only with the keystore's signed statement of it for `owner`,
+this wallet, the standard `wallet-two-key-ml-dsa-65` and a root the SDK accepts
+(`KEY_ROOTS`), once the keystore DAO (`dao.outlayer.near`,
+`dao.outlayer.testnet`; option `keystoreDaoId`) answers that the signing
+keystore is approved. It takes the account only when it is the `0s` address of
+the two key hashes on the published build (option `walletContractBuilds`),
+`owner` itself, or an account under `owner` (`….<owner>`), and the chain shows
+it holds exactly that pair of hashes (`w_public_key`). Any other account is refused whatever it answers: anyone can
+deploy a contract that returns a pair. An account of the owner's is the
+owner's to keep, with whatever else runs there. The build is held to the
+list for a `0s` address, which commits to it; the code an owner's account or a
+sub-account runs is not read (the `outlayer` CLI's `collect` reads it for
+every account).
+
+`owner` is what all of this is held to, so it comes from the agent's operator
+or its configuration. No API answer is a source for it: not the setup, and not
+`exit_owner` of the wallet's status.
+
+`verifyTeeKey` is the statement check for the answer of
+`client.getWalletContractKey()`; `verifyNep413` is the signature check. Both
+verify Ed25519 strictly: a signature in a non-canonical encoding and a key or
+an `R` of small order are refused, as the enclave refuses them.
+
+`verifyPolicyStatement` is the same check for a policy. The owner cannot
+decrypt the ciphertext `client.policy.encrypt()` answers, or the one the
+contract holds, so both come with the plaintext (`policy_json`) and the
+keystore's statement that this ciphertext encrypts exactly that text for this
+wallet. Pass the answer of `client.policy.encrypt()` — or of
+`client.policy.open(encryptedData)`, with `encrypted_data` from your own
+`get_wallet_policy` view call — together with the key the policy is stored
+under (`ed25519:<hex>`: the wallet's own key for the agent's policy,
+`contract_policy_pubkey` of `client.getWalletContract()` for the wallet
+contract's), the ciphertext, the keystore DAO and a NEAR RPC. It
+returns the plaintext once the signature holds and the DAO approves the
+keystore; read the policy from that text before the ciphertext is signed into
+`store_wallet_policy`. The statement also names the hash a locked policy's
+approvers vote on (`policy_hash`): an approver passes the `policy_update`
+approval's `request_data` with `policyHash` set to the `policy_hash` of the
+operation it signs, and reads the new policy only from the text returned.
+
+`collectSetup` refuses a key that is not the agent's key the API recorded.
+`client.getWalletContract()` reads the account, that public key and its hash
+back, with the key the wallet contract's policy is stored under
+(`contract_policy_pubkey`); it throws `NotFoundError` for a wallet with no wallet contract.
+`client.getWalletContractKey()` and
+`client.putWalletContract(account, agentPublicKey)` are the same steps for an
+owner who installs the contract without the page: the account is taken when
+it is the owner's, a sub-account of it or a `0s` address of this pair on an
+approved build, and its pair on chain is the hash of `agentPublicKey` and the
+hash the keystore stated. A wallet that has a wallet contract keeps it:
+naming any other account, under the same agent key or another, throws
+`CustodyError` with `conflict`, and only a setup its owner finishes moves it.
+
+### Running an operation
+
+The operation routes take no API key. `WalletContract` signs every request
+with the agent's key: an ML-DSA-65 signature, 3309 bytes in base64 in the
+`x-agent-signature` header.
+
+```ts
+import { AgentKey, WalletContract } from '@outlayer/sdk';
+
+const contract = new WalletContract({
+  account: 'trader.alice.near', // the wallet contract's account
+  key,
+  teeKeyHash, // the enclave's half is held to it
+  // network: 'testnet', // the API of the network (else OUTLAYER_NETWORK, else
+  //                     // mainnet); `baseUrl` overrides it
+});
+
+const op = { kind: 'transfer', to: 'bob.near', amount: '1000000000000000000000000' } as const;
+const state = await contract.run('pay-1', op);
+
+if (state.status === 'pending_approval') {
+  // The policy asks for approvers: they vote on state.approval_id.
+  // An approval starts nothing. After they voted, ask again under the same id:
+  await contract.run('pay-1', op);
+}
+```
+
+`run(id, op)` asks for the operation under an id of the agent's choice (1 to
+64 letters, digits, `-`, `_`). When the answer is `awaiting_signature` it
+checks that the returned request is the operation that was asked for, from
+this wallet contract on this network, dated no later than the agent's clock
+and inside the ten minutes the contract takes it for, and with the enclave's
+own gas for a move on NEAR Intents (`messageIsFor`), verifies the enclave's half (the public
+key it carries has to hash to `teeKeyHash`, and its signature has to verify
+under that key), and refuses a second request under an id it has signed for
+(an answer that names another id than the one asked for is refused: `ask`,
+`get` and `relay` throw). That record lives in the `WalletContract` object and
+does not outlive it: after a relay whose outcome is unknown, read the same id
+with `get`, and take no new id for the same payment within the request's ten
+minutes. A swap and a withdrawal to another chain are signed only when
+1Click's own quote of the deposit address is the operation (its `amountIn`
+is the operation's amount, it names no `referral`, and its slippage is at
+most `maxSlippageBps`, 100 by default), still waiting for its deposit,
+requested with a deadline (`quoteRequest.deadline`) ahead and no
+further than 24 hours (the API asks for 600 seconds).
+Then it signs the agent's half, last, and relays it: the agent's public key
+and its signature, about 7 KB. The API assembles the proof the wallet contract
+takes from the two halves. It returns where the operation stands:
+
+| `status` | Meaning |
+|---|---|
+| `pending_approval` | Waits for approvers (`approval_id`). Call `run` again with the same id and the same operation after they voted. |
+| `success` / `failed` | The outcome on chain (`tx_hash`, `result`). |
+| `relayed` | The transaction was sent and its outcome is not recorded yet; `contract.get(id)` settles it. |
+| `closed` | Ended with nothing sent, for `reason`: the vote was rejected or expired, an approval was not used within its 24 hours, a prepared request was not relayed within its ten minutes, its transaction was not on chain fifteen minutes after the request was made, the node refused it three times, or it was refused when it was prepared after its approval. |
+
+Asking again under the same id continues the same operation; the same id with
+another operation is refused. A wallet has one prepared request at a time:
+while another operation was handed the enclave's half, did not succeed and
+is within its ten minutes and 30 seconds more, a new id is refused with a `CustodyError` whose
+`code` is `'operation_waiting'` and whose `waitingOperationId` names that
+operation. A `failed` operation, and one `closed` after it was handed the
+enclave's half, hold the wallet the same way. Read it with
+`contract.get(waitingOperationId)`, relay it if it is still wanted, or ask
+again once its time has ended; there is no cancel.
+Operations are run one after another. Usage against the wallet contract's
+policy's limits is counted when the request is prepared, and it is not given back. `ask` and `relay` are
+the steps of `run`, and `get` reads where an operation stands, for an agent
+that drives them itself.
+
+An operation is one of six kinds. Amounts are decimal strings in the smallest
+unit; a token is its id inside NEAR Intents (`nep141:<account>`).
+
+| `kind` | Fields | What it does |
+|---|---|---|
+| `transfer` | `to`, `amount` | Sends NEAR from the wallet contract |
+| `call` | `to`, `method`, `args_base64`, `gas`, `deposit` | A function call from the wallet contract |
+| `withdraw` | `to`, `amount`, `token` | A NEP-141 token out of NEAR Intents to a NEAR account |
+| `intents_transfer` | `to`, `amount`, `token` | A token to another account inside NEAR Intents |
+| `swap` | `token_in`, `amount_in`, `token_out`, `min_out` | A swap through 1Click; the output arrives in the wallet contract's balance inside NEAR Intents |
+| `cross_chain_withdraw` | `to`, `amount`, `token`, `chain` | A withdrawal to another chain through 1Click |
+
+For a swap and a withdrawal to another chain the state carries `quote` (what
+1Click quoted) and, once the input was sent, `route_status` on a read. Before
+it signs one, `relay` reads 1Click's own quote of the request's deposit address
+(`GET /v0/status`, from `oneClickUrl`, `https://1click.chaindefuser.com` by
+default) and signs only a quote that is the operation: the same input and
+amount, the output to the wallet contract (a swap, at least `min_out`) or to
+`to` as the same token on `chain` (a withdrawal), refunds to the wallet
+contract, no app fee or rebate, a slippage of at most `maxSlippageBps` (100,
+1%, by default: what the API asks for), and an address still waiting for its
+deposit before its deadline. A request already signed under the same id is
+sent again without a second check. An unreachable 1Click signs nothing.
+
+A refusal is a `CustodyError`: one of the API's, with its `code` and `status`
+(`policy_denied`, `wallet_frozen`, `wallet_busy`, `below_min_amount_out`, …),
+or one of the client's own checks, with neither: the returned request is not
+the operation that was asked for, the enclave's half does not verify, or
+1Click's quote is not the operation. In each of the latter cases nothing was
+signed. Two of the client's errors say otherwise in their text: a request
+that got no answer may or may not have reached the API, and a relay whose
+answer names another id was sent.
 
 ## Documentation
 
@@ -335,7 +656,7 @@ try {
   if (err instanceof PolicyDeniedError) {
     console.log('Policy rejected:', err.message);
   } else if (err instanceof WalletFrozenError) {
-    console.log('Wallet is frozen by the controller');
+    console.log('Wallet is frozen, by its owner or by its policy');
   } else {
     throw err;
   }
@@ -366,7 +687,7 @@ Reusing the same key does not re-execute, and does not return the stored result 
 ```ts
 const client = new OutlayerClient({
   apiKey: process.env.OUTLAYER_API_KEY!,
-  network: 'mainnet',                           // default; or 'testnet'
+  network: 'mainnet',                           // or 'testnet'; see below for the default
   baseUrl: 'https://api.outlayer.ai', // optional, overrides network
   fetch: customFetch,                           // optional, for SSR/proxies
   retry: {
@@ -380,6 +701,29 @@ const client = new OutlayerClient({
 ### Testnet vs mainnet
 
 `network: 'testnet'` targets `https://testnet-api.outlayer.ai`. Useful for development without spending real funds.
+
+A call that does not pass `network` takes it from the environment variable
+`OUTLAYER_NETWORK` (`mainnet` or `testnet`, the same variable the `outlayer`
+CLI reads), and runs on mainnet when it is unset. This holds for every call
+that takes `network`: `new OutlayerClient`, the static `register` and
+`createExitLink`, `fetchWebhookKeys`, `createWebhookKeyCache`, `openSetup`,
+`collectSetup`, `dropSealedKey` and `WalletContract` (whose network also
+chooses the keystore DAO and the NEAR RPC of a setup). The order is:
+
+1. `network` passed to the call;
+2. `OUTLAYER_NETWORK`;
+3. `mainnet`.
+
+A `baseUrl` still overrides the API's URL. Any other value of
+`OUTLAYER_NETWORK`, the empty string included, throws on the call that would
+read it. The variable is read from `process.env` on each call that resolves a
+network; where there is no `process` (a browser) the default is `mainnet`.
+`resolveNetwork(network?)` answers the same resolution, e.g. for
+`NETWORK_BASE_URLS[resolveNetwork()]` as the inbox's `baseUrl`.
+
+```bash
+OUTLAYER_NETWORK=testnet node agent.js   # every call without `network` goes to testnet
+```
 
 **Important**: NEAR Intents (cross-chain swaps and gasless withdrawals) only work on mainnet. On testnet you can still:
 - register a wallet, derive addresses

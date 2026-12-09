@@ -39,6 +39,10 @@ type PolicyRules = {
     allowed_days?:  number[];  // 1 = Monday … 7 = Sunday
   };
   rate_limit?: { max_per_hour: number };
+  recipients?: Array<{
+    address: string;   // matched as addresses.list matches; must pass the address list
+    exempt: true;      // a payment on NEAR to it is outside the limits, the hourly count and the approvals
+  }>;
 };
 
 type ApprovalConfig = {
@@ -55,6 +59,18 @@ type ApprovalConfig = {
 ```
 
 `"*"` as a token ID matches all tokens in `limits`; `auto_up_to` names each token and has no `"*"`. Amount strings are in the token's smallest unit — yoctoNEAR for NEAR, satoshis-equivalent for tokens with custom decimals.
+
+`recipients` lists exempt addresses. A payment on NEAR to one — `transfer`,
+`withdraw` to that account, `intents_transfer` — is not counted in `limits`,
+not held to the hourly count and not put before the approvers. The freeze,
+`transaction_types`, the tokens, the address list, `time_restrictions` and the
+capabilities still apply. A withdrawal to another chain and a `call` aimed at
+the address (an `ft_transfer` of a NEP-141 token from the wallet's NEAR
+account included) are counted. An entry for an address the address list
+refuses, an address named twice and `exempt: false` are refused when the
+policy is stored. Every payment is recorded under its recipient, and the
+exempt ones are taken off the totals when an operation is judged: the `usage`
+of `policy.get()` is the gross total.
 
 ## EVM signing capability (`evm_sign`)
 
@@ -93,7 +109,7 @@ EVM payloads synchronously and never queues them for multisig.
 
 ## Storage model
 
-The policy is stored **on-chain in encrypted form**. Only the keystore TEE can decrypt it. The controller (the NEAR account that first set the policy) is recorded on-chain and can update or freeze the wallet without going through any API.
+The policy is stored **on-chain in encrypted form**. Only the keystore TEE can decrypt it. The controller (the NEAR account that first set the policy) is recorded on-chain and can update or freeze the policy's entry without going through any API. An agent with a wallet contract has two entries, each frozen and locked on its own ([Freezing a wallet](#freezing-a-wallet-emergency-stop)).
 
 Flow:
 
@@ -123,22 +139,35 @@ const encrypted = await client.policy.encrypt({
 });
 // → { encrypted_base64, wallet_pubkey }
 
-// 2. Sign it (keystore signs SHA256(encrypted) with the wallet's key)
-const sig = await client.policy.sign(encrypted.encrypted_base64);
-// → { signature_hex, public_key_hex }
+// 2. Sign it for the account that will send the transaction
+const sig = await client.policy.sign(encrypted.encrypted_base64, 'controller.near');
+// → { signature_hex, public_key_hex, version, locked, unfreeze, valid_until, policy_hash }
+//   (or `status: 'pending_approval'` when the policy on chain is locked)
+
+if ('status' in sig) throw new Error(`locked: the approvers decide approval ${sig.approval_id}`);
 
 // 3. Submit on-chain (your controller account, via near-api-js)
 const near = await connect({ networkId: 'mainnet', keyStore: ... });
 const account = await near.account('controller.near');
+const storageDepositYocto = await account.viewFunction({
+  contractId: 'outlayer.near',
+  methodName: 'estimate_wallet_policy_cost',
+  args: { wallet_pubkey: encrypted.wallet_pubkey, encrypted_data: encrypted.encrypted_base64 },
+});
 await account.functionCall({
   contractId: 'outlayer.near',
   methodName: 'store_wallet_policy',
   args: {
     wallet_pubkey: encrypted.wallet_pubkey,
     encrypted_data: encrypted.encrypted_base64,
-    signature: sig.signature_hex,
+    wallet_signature: sig.signature_hex,
+    // inside the signature: pass exactly as answered
+    version: sig.version,
+    locked: sig.locked,
+    unfreeze: sig.unfreeze,
+    valid_until: sig.valid_until,
   },
-  attachedDeposit: '50000000000000000000000', // 0.05 NEAR storage deposit
+  attachedDeposit: storageDepositYocto, // the contract's own figure for this policy
 });
 
 // 4. Tell the coordinator to drop its no-policy cache
@@ -147,10 +176,82 @@ await client.policy.invalidateCache(walletId);
 
 The SDK does steps 1, 2, and 4. Step 3 is intentionally outside the SDK — it's a NEAR transaction by the controller, signed by their wallet, and the SDK should not need access to the controller's keys.
 
+## Two policies: an agent with a wallet contract
+
+A wallet with a wallet contract has two policies, each its own entry in the
+policy contract, with its own key, version, lock, freeze, approvers, waiting
+changes and spend counters:
+
+| `policyOf` | Governs | Stored under (`wallet_pubkey`) |
+|---|---|---|
+| `'agent'` (the default) | what the enclave signs for the working account alone: every route of the `wk_` | the wallet's own key, `ed25519:<hex of the NEAR address>` |
+| `'wallet_contract'` | what the enclave co-signs from the wallet contract: every operation of `/wallet/contract/v1/operations` | a key the enclave derives for it: `contract_policy_pubkey` of `client.getWalletContract()`, and of each wallet in the owner's wallet list (`GET /wallet/v1/owner/wallets`: null for a wallet with no wallet contract, or when it could not be read this time — ask again) |
+
+Every policy call names the policy: `client.policy.get(policyOf)`,
+`client.policy.encrypt({ …, policy_of })`, `client.policy.sign(encrypted, caller, { policyOf })`
+and `client.policy.open(encryptedData, policyOf)`. Each answer names it back
+(`policy_of`) with the key it is stored under (`wallet_pubkey`); `sign` throws
+when the answer is for the other policy. `'wallet_contract'` on a wallet with
+no wallet contract is `400 bad_request`.
+
+- **Usage is per policy.** `policy.get('wallet_contract').usage` counts what
+  left the wallet contract; `policy.get().usage` what the working account
+  spent. A move from the wallet contract to the working account counts in the
+  first only.
+- **A wallet contract with no policy of its own** is judged by the built-in
+  default, never by the agent's policy: every operation but a call to the
+  intents contract. At the start the agent holds no money and the owner is
+  not asked; the owner sets both policies when the agent gets money, and the
+  site says so where a wallet contract is funded and where its setup ends.
+- **The wallet contract's policy is the owner's.** It must be stored by the
+  wallet's exit owner: stored by any other account, every operation of the
+  wallet contract answers `403 policy_denied`. The agent's policy is
+  enforced whoever stored it. With an owner, `controller.near` below is the
+  exit owner's account.
+- **Store both in one transaction**: two `store_wallet_policy` actions, one per
+  policy, each with its own `wallet_pubkey`, signature and deposit, in one
+  NEAR transaction, so both apply or neither does. Nothing links the two
+  entries: freezing or locking one leaves the other as it was. Write the same
+  approvers and lock into both if that is what you mean, and freeze or
+  unfreeze both (`freeze_wallet` once per key) in one transaction, as the
+  site does. A locked policy of a wallet with an owner is signed only with
+  the owner's exit approvers and threshold in force, so two locked policies
+  stored together have the same approvers.
+- **Votes are bound to one policy.** An approver's vote names the key of the
+  policy the approval is about: an operation of the wallet contract and a
+  change of the wallet contract's policy are decided by that policy's
+  approvers, under its key; a vote under one key releases nothing under the
+  other. A locked change of either waits for its own approvers.
+- **Verify each statement against its own key.** Pass the key the policy is
+  stored under as `walletPubkey` to `verifyPolicyStatement`: the wallet's own
+  key for `'agent'`, `contract_policy_pubkey` for `'wallet_contract'`. The
+  statement's `wallet` line is that key, so a statement of one policy does
+  not verify as the other.
+
+```ts
+const { contract_policy_pubkey } = await client.getWalletContract();
+const agentKey = `ed25519:${nearAddress}`;
+const [agentPolicy, contractPolicy] = await Promise.all([
+  client.policy.get(),
+  client.policy.get('wallet_contract'),
+]);
+
+const encAgent = await client.policy.encrypt({ wallet_id: walletId, rules: agentRules, approval });
+const encContract = await client.policy.encrypt({ wallet_id: walletId, policy_of: 'wallet_contract', rules: contractRules, approval });
+// encAgent.wallet_pubkey === agentKey; encContract.wallet_pubkey === contract_policy_pubkey
+await verifyPolicyStatement(encAgent, { walletPubkey: agentKey, encryptedData: encAgent.encrypted_base64, keystoreDaoId, rpcUrl });
+await verifyPolicyStatement(encContract, { walletPubkey: contract_policy_pubkey, encryptedData: encContract.encrypted_base64, keystoreDaoId, rpcUrl });
+
+const sigAgent = await client.policy.sign(encAgent.encrypted_base64, 'controller.near');
+const sigContract = await client.policy.sign(encContract.encrypted_base64, 'controller.near', { policyOf: 'wallet_contract' });
+// Then one transaction from controller.near to outlayer.near with two
+// store_wallet_policy function-call actions, built as in "Setting a policy".
+```
+
 ## Reading the current policy
 
 ```ts
-const { rules, approval, frozen, usage } = await client.policy.get();
+const { rules, approval, frozen, policy_frozen, contract_frozen, usage } = await client.policy.get();
 
 // `usage` shows current accumulated spending against velocity limits:
 // { daily: { '*': '45000000000000000000000000' } } means 45 NEAR spent today
@@ -162,20 +263,54 @@ Useful for showing the user how close they are to their limits.
 
 Same flow as setting — `store_wallet_policy` overwrites the existing entry, as long as the call comes from the original `owner` (the first account that set the policy).
 
+Under `approval.locked` the change waits for the approvers: `policy.sign` answers `pending_approval`, and once they have voted the signature is on `requests.get(request_id)`. File it within a day of the approval's end: the signature carries `valid_until`, and the contract refuses it after (`this policy signature expired at T`). A lock that names the account storing the policy among its approvers is refused; only that exact account is checked, so name approvers whose keys the controller's key does not reach.
+
+`delete_wallet_policy` is refused under a lock. It refunds the deposit held and keeps the policy's version record, charged with the first write and never refunded, so a policy stored again under the key continues the versions (view `get_wallet_policy_version`).
+
 ## Freezing a wallet (emergency stop)
 
-`freeze_wallet` is a direct on-chain call by the controller. **No API key needed** — even if the API key is compromised, the controller can freeze the wallet by signing a NEAR transaction:
+`freeze_wallet` is a direct on-chain call by the controller. **No API key needed** — even if the API key is compromised, the controller can freeze the wallet by signing a NEAR transaction.
+
+**Each policy has its own freeze**: `freeze_wallet` freezes the entry it names. For an agent with a wallet contract, the wallet contract's entry (`contract_policy_pubkey`) stops what leaves the wallet contract; the agent's entry (`ed25519:<hex of the NEAR address>`) stops the working account. Freezing one leaves the other running. The site's freeze on Wallets (`https://app.outlayer.ai/wallet/manage`) freezes both in one transaction; from your own code, send one `freeze_wallet` action per key in one transaction. If the agent's key may have leaked, the wallet contract's entry is the one that stops moves made with that key. The same holds for a lock: each policy is locked or unlocked on its own; the site sets both together.
 
 ```ts
-// From the controller's NEAR account:
-await account.functionCall({
-  contractId: 'outlayer.near',
-  methodName: 'freeze_wallet',
-  args: { wallet_pubkey: encrypted.wallet_pubkey },
+import { transactions } from 'near-api-js';
+
+// Both keys, read before you need them: the agent's is its NEAR address;
+// the wallet contract's policy key is `contract_policy_pubkey` of
+// client.getWalletContract(), or of the wallet in the owner's wallet list.
+const agentKey = `ed25519:${nearAddress}`;
+const contractPolicyKey = contract_policy_pubkey;
+
+// From the controller's NEAR account: one transaction, one action per entry.
+// A wallet with no wallet contract has the agent's entry alone.
+await account.signAndSendTransaction({
+  receiverId: 'outlayer.near',
+  actions: [
+    transactions.functionCall('freeze_wallet', { wallet_pubkey: agentKey }, 30_000_000_000_000n, 0n),
+    transactions.functionCall('freeze_wallet', { wallet_pubkey: contractPolicyKey }, 30_000_000_000_000n, 0n),
+  ],
 });
 ```
 
-On the next operation, the keystore reads fresh policy from chain, sees `frozen: true`, and rejects. Unfreezing is the inverse (`unfreeze_wallet`).
+On the next operation, the keystore reads fresh policy from chain, sees `frozen: true`, and rejects. A freeze also moves that policy's version on, so a write of that policy signed before it is refused on chain (`policy version is N`): sign it again. Unfreezing is the inverse (`unfreeze_wallet`, one action per key), except while the policy is locked (`approval.locked`): then the contract refuses it for that entry, and its freeze is lifted by a write of that policy signed with `unfreeze` and its `policyOf` — `sign-policy` with `"unfreeze": true`, which that policy's approvers vote on with the rest of the change, and `store_wallet_policy` with the `unfreeze` the answer carries. The lock stays. A lock guards against the controller's own key, so that key does not lift a freeze under it. Two locked policies, both frozen, take two such writes:
+
+```ts
+const heldAgent = await client.policy.sign(encAgent.encrypted_base64, 'controller.near', { unfreeze: true });
+const heldContract = await client.policy.sign(encContract.encrypted_base64, 'controller.near', { unfreeze: true, policyOf: 'wallet_contract' });
+```
+
+### A freeze in the policy
+
+The policy carries a freeze of its own: `frozen: true` in `client.policy.encrypt({ … })`.
+While it holds the wallet starts no operation, whatever the contract's flag says. It changes only
+by a policy write, so on a locked policy (`approval.locked`) setting it and lifting it both
+wait for the approvers' quorum. `policy.get()` answers `frozen` (either freeze),
+`policy_frozen` (the policy's own) and `contract_frozen` (the contract's); send
+`policy_frozen` back as `frozen` when you rewrite a policy and mean to keep it. The answer
+is the API's copy: before a rewrite that must keep a freeze, take `encrypted_data` from your
+own `get_wallet_policy` view call, open it with `client.policy.open(encryptedData)` and pass
+the answer to `verifyPolicyStatement`; its text is the policy in force.
 
 ## Multisig (approval workflows)
 

@@ -6,6 +6,190 @@ All notable changes to `@outlayer/sdk`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **Breaking:** Agent On-chain custody runs on the `wallet-two-key-ml-dsa-65`
+  wallet contract. Both keys of a wallet contract are ML-DSA-65 (FIPS 204),
+  the contract holds the hash of each public key
+  (`SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ key)`), and a signature travels
+  with its key. A wallet contract of the Ed25519 two-key standard is not
+  served: set the agent up again.
+  - `putWalletContract` on a wallet that has a wallet contract takes only the
+    account on record; any other account throws `CustodyError` with
+    `conflict`. The wallet moves to another account only by a setup its owner
+    finishes with their own signature of the hand-over.
+  - `AgentKey.fromSeed(seed)` is synchronous and makes an ML-DSA-65 key.
+    `publicKey` is 1952 bytes in base64; `keyHash` is its hash in hex, the
+    first half of the contract's pair. `signHalf(msg)` returns a `Half`
+    (`{ public_key, signature }`, base64) and `signRequest(…)` returns the
+    headers; both are synchronous and hedged, so two signatures of the same
+    bytes differ.
+  - The agent's key comes from the owner's NEP-413 signature over a message
+    with the nonce `outlayer/agent-key/v2/nonce`, under the domain
+    `outlayer/agent-key/v2` (`agentKeyRequest`, `agentKeySeed`).
+  - An HTTPS request to the operation routes is signed under
+    `OUTLAYER_AGENT_REQUEST/V2`; `x-agent-signature` is base64 (4412
+    characters).
+  - `WalletContractOptions` takes `teeKeyHash` in place of `teePublicKey`.
+    `OperationState.tee_half` is a `Half`; `verifyTeeHalf(msg, half,
+    teeKeyHash)` is synchronous and holds the half's public key to the hash.
+    `relay` sends `agent_half` as a `Half`.
+  - The keystore's statement is `OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2`:
+    `teeKeyStatement(dao, scope, walletId, root, teeKeyHash)` with the lines
+    `standard:`, `root:` and `tee_hash:`. `verifyTeeKey` returns the hash of
+    the TEE's key and refuses another standard and a root outside `KEY_ROOTS`.
+    `TeeKeyAnswer` carries `tee_key_hash`, `standard` and `root`.
+  - A setup's one-time key is an X-Wing key: `SetupKey.generate()` is
+    synchronous, `publicKey` is 1216 bytes in base64 and `hash` its SHA3-256.
+    The setup link is `#to=<hash>&setup=<token>`; `openSetup` refuses an
+    answer whose token is not 32 bytes of lowercase hex. The sealed agent key is
+    format `0x04`, 1233 bytes (`AGENT_KEY_SEALED_FORMAT`,
+    `AGENT_KEY_SEALED_LEN`).
+  - `collectSetup` requires `walletId` (the agent's wallet id: `wallet_id`
+    of `GET /wallet/v1/address` under the wallet's own key, for the wallet
+    an owner created through `createExitLink` once the owner has finished
+    the link) and refuses a setup the API names for another wallet. It returns `teeKeyHash` in place of `teePublicKey`, with
+    `sealedKeyDropped`, and refuses a setup whose sealed key was dropped. It
+    drops nothing by itself: see `store` and `dropSealedKey` below.
+  - `collectSetup` refuses an account that does not run one of
+    `walletContractBuilds` on chain (its own code or the global contract it
+    uses): a named account may run any contract that answers `w_public_key`
+    with the pair.
+  - `encodeRequestMessage` and `requestHash` take a call's `args` in standard
+    base64 with padding only, as the wallet contract does, and throw on any
+    other spelling.
+  - `messageIsFor(msg, op, account, network, nowMs?)` takes the network and
+    also refuses a request for another chain, one dated after the agent's
+    clock or past `REQUEST_TIMEOUT_SECS`, and a move on NEAR Intents with any
+    gas but the enclave's (30 Tgas for `mt_transfer`, 80 Tgas for
+    `ft_withdraw`). `WalletContract.relay` refuses the same.
+  - `verifyNep413`, `verifyTeeKey` and `verifyPolicyStatement` verify Ed25519
+    strictly: a non-canonical signature and a key or `R` of small order are
+    refused.
+  - `WalletContract` refuses an operation id that is not 1 to 64 characters
+    of letters, digits, `_` and `-`, and a `teeKeyHash` equal to the agent's
+    own key hash; `stateBytes` and `deterministicAccount` refuse two equal
+    hashes; `teeKeyStatement` throws on a field with a line break and on a
+    wallet id with `:`.
+  - `AgentKey` and `SetupKey` hold their secrets in private fields and
+    serialize to their public parts.
+  - `deterministicAccount`, `stateBytes` and `stateInitBytes` take the two key
+    hashes; `WALLET_CONTRACT_CODE_HASH_HEX` is the build of the new standard.
+  - `client.putWalletContract(accountId, agentPublicKey)` takes the agent's
+    public key. `WalletContractKeyResponse` carries `tee_key_hash`,
+    `standard` and `root`; `WalletContractResponse` carries `agent_key_hash`.
+- **Breaking:** Node 20.19 or later. The CommonJS build carries the
+  ES-module-only `@noble` libraries inside it. `@noble/curves` 2.4.0 is a
+  dependency, pinned exactly like `@noble/hashes` and `@noble/post-quantum`.
+
+### Added
+
+- `collectSetup` option `store`: called with what was collected once
+  everything is verified; the API is told to drop the sealed key after it
+  returns (`POST /wallet/v1/contract/setup/collected`) and the one-time key is
+  destroyed. A drop that fails after `store` returned still returns the key,
+  with `sealedKeyDropped: false` and `dropError`. Types `CollectedSetup`,
+  `StoredSetup`.
+- `dropSealedKey(options, key?)`: tells the API to drop the sealed key, for an
+  agent that stores its seed itself or retries a failed drop.
+  `SetupKey.destroy()` wipes the one-time secret.
+- `keyHash`, `WALLET_STANDARD`, `KEY_ROOTS`, `PUBLIC_KEY_LEN`,
+  `SIGNATURE_LEN`, type `Half`.
+- `sealAgentKey`, `openAgentKey`, `recipientKeyHash`, `RECIPIENT_KEY_LEN`: the
+  seal of an agent's key, as an owner's page makes it. `openAgentKey` answers
+  `null` for a seal that does not open and throws the runtime's own error
+  when it cannot decrypt at all.
+- Type `PolicyOf` (`'agent' | 'wallet_contract'`): which of a wallet's
+  policies `policy.get`, `policy.open` and `policy.sign` act on.
+- `OUTLAYER_NETWORK`: a call that does not pass `network` takes it from this
+  environment variable (`mainnet` or `testnet`, as the `outlayer` CLI reads
+  it), and runs on mainnet when it is unset. An explicit `network` wins; any
+  other value, the empty string included, throws. It holds for
+  `OutlayerClient` and its static `register` and `createExitLink`,
+  `fetchWebhookKeys`, `createWebhookKeyCache`, `openSetup`, `collectSetup`,
+  `dropSealedKey` and `WalletContract`. Read from `process.env`; without
+  `process` (a browser) the default is mainnet. `resolveNetwork(network?)`
+  and `NETWORK_ENV` are exported.
+- `SetupKey.exportSecret()` and `SetupKey.importSecret(saved)`: the setup's
+  one-time key as text (`outlayer-setup-key-v1:` and 32 bytes in lowercase
+  hex, `SETUP_KEY_SECRET_PREFIX`), for an agent that does not live until its
+  owner has finished; `collectSetup` and `dropSealedKey` take the key made
+  again. `importSecret` throws `CustodyError` on any other text;
+  `exportSecret` throws once the key was destroyed.
+
+### Fixed
+
+- A request field the API gives a default is optional in the types:
+  `client.withdraw({ chain, to, amount })` and `withdrawDryRun` without
+  `async` type-check again, as do `confidentialWithdraw` without `async`,
+  `signMessage` without `format`, `evmSignMessage` without `encoding`,
+  `putBinding` without `kind` and `createLimitOrder` without `recipient_type`
+  or `deposit_type`. The types are generated with
+  `--default-non-nullable false`; no response type changes.
+- The README quickstart reads `api_key` and `handoff_url`, the fields
+  `register()` answers.
+
+## [0.1.0-alpha.5] — 2026-12-01
+
+### Changed
+
+- **Breaking:** an approver's vote text has a fifth field,
+  `{vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`; a vote
+  signed over the four-field text is refused. Approvals carry `valid_until`.
+- **Breaking:** `policy.sign` sends `unfreeze` (default `false`) and throws
+  when the answer's `unfreeze` is not the one asked, or when the answer is
+  neither a signed write nor one held for approval. Pass `unfreeze` to
+  `store_wallet_policy` as answered.
+
+### Added
+
+- `policy.sign(encryptedData, caller, { unfreeze })`: the write also lifts
+  the contract's freeze (under a lock, with the approvers' quorum).
+  `policy.encrypt` takes `frozen`; `policy.get()` answers `policy_frozen` and
+  `contract_frozen`.
+- `approvalVoteText(vote, detail)`: the text an approver signs for a vote,
+  `{vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`. It throws
+  when `valid_until` is missing, has passed, lies more than 24 hours (plus
+  5 minutes) ahead, or is not the approval's `expires_at` in whole seconds.
+- Agent On-chain custody. On `OutlayerClient`: `getWalletContractKey()`,
+  `putWalletContract(accountId)` and `getWalletContract()` (types
+  `WalletContractKeyResponse`, `WalletContractResponse`). `AgentKey` and
+  `WalletContract` run a wallet contract's operations under the agent's
+  signature (`WalletContractOptions` takes `teePublicKey`: the enclave's half
+  is verified before the agent signs its own). `SetupKey`, `openSetup()` and
+  `collectSetup()` open a setup for the owner and collect the agent's key,
+  derived from the owner's NEP-413 signature, which the owner's page seals
+  with its key to a one-time key the setup link carries (`&to=`).
+  `collectSetup` verifies the signature (`verifyNep413`), that its key is a
+  full-access key of `owner` and that the account holds the pair on chain,
+  all through the NEAR RPC; the account is taken only as the `0s` address of
+  the pair on an accepted build (option `walletContractBuilds`), `owner`
+  itself or an account under `owner`, and any other is refused; it takes the enclave's key only with the
+  keystore's signed statement of it, for the wallet's `owner`, by a keystore
+  the DAO approves (`verifyTeeKey`; options `network`, `keystoreDaoId`,
+  `rpcUrl`, `walletId`). `relay` signs a swap or a withdrawal to another chain
+  only when 1Click's own quote of the deposit address is the operation
+  (`checkRoute`; options `oneClickUrl`, `maxSlippageBps`): its `amountIn` is
+  the operation's amount, it names no `referral`, and the deadline it was
+  requested with is no further than 24 hours ahead. `WalletContractOptions`
+  takes `network` (`mainnet` by default), which chooses the API when
+  `baseUrl` is not given. `WalletContract.ask(id, …)` and `get(id)` throw
+  a `CustodyError` for an answer that names another id, so `run` and `relay`
+  sign one request per id of the agent's own. A new id refused while another
+  operation of the wallet waits is a `CustodyError` with `code`
+  `'operation_waiting'` and `waitingOperationId`. Nothing of the binding
+  methods changes.
+- `verifyPolicyStatement` and `policyStatement` (types
+  `PolicyStatementAnswer`, `PolicyStatementExpectation`): hold a policy's
+  ciphertext to its plaintext by the keystore's signed
+  `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`,
+  `vote`), with the keystore approved by the DAO through the caller's RPC;
+  option `policyHash` holds the `vote` line to the hash an approver signs.
+  `client.policy.encrypt()` answers `policy_json`, `policy_hash`,
+  `keystore_public_key` and `policy_statement_signature`;
+  `client.policy.open(encryptedData)` answers the plaintext of a ciphertext
+  with the same statement.
+
+### Changed
+
 - **Breaking.** A withdrawal with `memo` is refused (`memo_not_supported`):
   no route delivers a memo or a destination tag. `WithdrawRequest`,
   `SwapRequest` and `IntentsTransferRequest` no longer type-check with a field

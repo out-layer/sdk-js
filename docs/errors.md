@@ -34,7 +34,7 @@ try {
   await client.withdraw({ chain: 'near', to: 'bob.near', amount: '...' });
 } catch (err) {
   if (err instanceof WalletFrozenError) {
-    // Stop trying. The controller has frozen the wallet.
+    // Stop trying. The wallet is frozen, by its owner or by its policy.
     notifyOperator('Wallet frozen — escalating');
     return;
   }
@@ -167,7 +167,7 @@ switch (result.status) {
 | `missing_auth` | 401 | No `Authorization` header |
 | `invalid_api_key` | 401 | Key not found or revoked |
 | `timestamp_expired` | 401 | Signed-message timestamp too old |
-| `wallet_frozen` | 403 | Controller froze the wallet on-chain |
+| `wallet_frozen` | 403 | The wallet is frozen: by its owner on chain, or by its policy |
 | `policy_denied` | 403 | Action violates a policy rule |
 | `not_approver` | 403 | Caller's NEAR account is not in the approvers list |
 | `insufficient_balance` | 400 | Not enough funds for the requested amount + fees |

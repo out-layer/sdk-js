@@ -1250,6 +1250,26 @@ describe('client.policy', () => {
     expect(p.rules?.limits?.daily?.['*']).toBe('100');
   });
 
+  it('open() POSTs the ciphertext and returns the plaintext with the statement', async () => {
+    let receivedBody: unknown = null;
+    const answer = {
+      policy_json: '{"version":1}',
+      keystore_public_key: 'ed25519:keystore',
+      policy_statement_signature: 'ab'.repeat(64),
+    };
+    server.use(
+      http.post(`${BASE}/wallet/v1/open-policy`, async ({ request }) => {
+        receivedBody = await request.json();
+        return HttpResponse.json(answer);
+      }),
+    );
+    const client = new OutlayerClient({ apiKey });
+    expect(await client.policy.open('AAAA')).toEqual(answer);
+    expect(receivedBody).toEqual({ encrypted_data: 'AAAA', policy_of: 'agent' });
+    await client.policy.open('AAAA', 'wallet_contract');
+    expect(receivedBody).toEqual({ encrypted_data: 'AAAA', policy_of: 'wallet_contract' });
+  });
+
   it('encrypt() POSTs rules and returns encrypted blob', async () => {
     let receivedBody: unknown = null;
     server.use(
@@ -1280,13 +1300,88 @@ describe('client.policy', () => {
     server.use(
       http.post(`${BASE}/wallet/v1/sign-policy`, async ({ request }) => {
         receivedBody = await request.json();
-        return HttpResponse.json({ signature_hex: 'deadbeef', public_key_hex: 'abc' });
+        const asked = receivedBody as { unfreeze: boolean; policy_of: string };
+        return HttpResponse.json({
+          signature_hex: 'deadbeef',
+          public_key_hex: 'abc',
+          unfreeze: asked.unfreeze,
+          policy_of: asked.policy_of,
+        });
       }),
     );
     const client = new OutlayerClient({ apiKey });
     const r = await client.policy.sign('AAAA', 'alice.testnet');
-    expect(receivedBody).toEqual({ encrypted_data: 'AAAA', caller: 'alice.testnet' });
+    expect(receivedBody).toEqual({
+      encrypted_data: 'AAAA',
+      caller: 'alice.testnet',
+      unfreeze: false,
+      policy_of: 'agent',
+    });
     expect(r.signature_hex).toBe('deadbeef');
+    await client.policy.sign('AAAA', 'alice.testnet', { unfreeze: true, policyOf: 'wallet_contract' });
+    expect(receivedBody).toEqual({
+      encrypted_data: 'AAAA',
+      caller: 'alice.testnet',
+      unfreeze: true,
+      policy_of: 'wallet_contract',
+    });
+  });
+
+  it('sign() refuses an answer for the other policy', async () => {
+    server.use(
+      http.post(`${BASE}/wallet/v1/sign-policy`, () =>
+        HttpResponse.json({ signature_hex: 'deadbeef', public_key_hex: 'abc', unfreeze: false, policy_of: 'agent' }),
+      ),
+    );
+    const client = new OutlayerClient({ apiKey });
+    await expect(client.policy.sign('AAAA', 'alice.testnet', { policyOf: 'wallet_contract' })).rejects.toThrow(
+      /answered the agent policy, but wallet_contract was asked/,
+    );
+  });
+
+  it('sign() refuses an answer that is both signed and held, or neither', async () => {
+    const client = new OutlayerClient({ apiKey });
+    for (const answer of [
+      {
+        status: 'x',
+        request_data: { unfreeze: false },
+        signature_hex: 'deadbeef',
+        public_key_hex: 'abc',
+        unfreeze: true,
+      },
+      {
+        status: 'pending_approval',
+        request_data: { unfreeze: false },
+        signature_hex: 'deadbeef',
+        unfreeze: true,
+      },
+    ]) {
+      server.use(http.post(`${BASE}/wallet/v1/sign-policy`, () => HttpResponse.json(answer)));
+      await expect(client.policy.sign('AAAA', 'alice.testnet')).rejects.toThrow(
+        /neither a signed write nor one held/,
+      );
+    }
+  });
+
+  it('sign() refuses an answer whose unfreeze is not the one asked', async () => {
+    const client = new OutlayerClient({ apiKey });
+    for (const answer of [
+      { signature_hex: 'deadbeef', public_key_hex: 'abc', unfreeze: true },
+      { signature_hex: 'deadbeef', public_key_hex: 'abc' },
+      {
+        status: 'pending_approval',
+        approval_id: 'a',
+        request_id: 'r',
+        request_hash: 'h',
+        required_approvals: 2,
+        request_data: { unfreeze: true },
+      },
+    ]) {
+      server.use(http.post(`${BASE}/wallet/v1/sign-policy`, () => HttpResponse.json(answer)));
+      await expect(client.policy.sign('AAAA', 'alice.testnet')).rejects.toThrow(
+        /answered unfreeze .* but false was asked/,
+      );
+    }
   });
 
   it('invalidateCache() POSTs wallet_id and resolves to undefined', async () => {
@@ -2741,5 +2836,96 @@ describe('Limit orders', () => {
         price: '1',
       }),
     ).rejects.toBeInstanceOf(PolicyDeniedError);
+  });
+});
+
+describe('On-chain custody: the wallet contract of a wallet', () => {
+  const tee = 'cd'.repeat(32);
+  // the shapes the API carries: a public key in base64, a key hash in hex
+  const agent = btoa(String.fromCharCode(...new Uint8Array(1952).fill(0xab)));
+  const agentHash = 'ef'.repeat(32);
+  const contract = {
+    account_id: 'trader.alice.near',
+    agent_public_key: agent,
+    agent_key_hash: agentHash,
+  };
+
+  it('reads the enclave key the wallet contract is initialised with', async () => {
+    server.use(
+      http.get(`${BASE}/wallet/v1/contract/key`, ({ request }) => {
+        expect(request.headers.get('authorization')).toBe(`Bearer ${apiKey}`);
+        return HttpResponse.json({
+          tee_key_hash: tee,
+          standard: 'wallet-two-key-ml-dsa-65',
+          root: 'ckd-bls12-381:0',
+          scope: 'owner:alice.near:1',
+          keystore_public_key: 'ed25519:FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z',
+          tee_key_signature: '5e'.repeat(64),
+        });
+      }),
+    );
+    const client = new OutlayerClient({ apiKey });
+    const r = await client.getWalletContractKey();
+    expect(r.tee_key_hash).toBe(tee);
+    expect(r.standard).toBe('wallet-two-key-ml-dsa-65');
+    expect(r.root).toBe('ckd-bls12-381:0');
+  });
+
+  it("names the account with the agent's key and returns what the chain holds for it", async () => {
+    server.use(
+      http.put(`${BASE}/wallet/v1/contract`, async ({ request }) => {
+        // The body is the account and the agent's key, and nothing else: the
+        // route refuses a field it does not name.
+        expect(await request.json()).toEqual({
+          account_id: 'trader.alice.near',
+          agent_public_key: agent,
+        });
+        return HttpResponse.json(contract);
+      }),
+    );
+    const client = new OutlayerClient({ apiKey });
+    const r = await client.putWalletContract('trader.alice.near', agent);
+    expect(r.account_id).toBe('trader.alice.near');
+    expect(r.agent_public_key).toBe(agent);
+    expect(r.agent_key_hash).toBe(agentHash);
+  });
+
+  it('refuses an account set up for another wallet as a bad request', async () => {
+    server.use(
+      http.put(`${BASE}/wallet/v1/contract`, () =>
+        HttpResponse.json(
+          {
+            error: 'bad_request',
+            message:
+              "The wallet contract on `other.near` was not set up for this wallet: its TEE key is not this wallet's.",
+          },
+          { status: 400 },
+        ),
+      ),
+    );
+    const client = new OutlayerClient({ apiKey });
+    await expect(client.putWalletContract('other.near', agent)).rejects.toBeInstanceOf(
+      BadRequestError,
+    );
+  });
+
+  it('reads the wallet contract', async () => {
+    server.use(http.get(`${BASE}/wallet/v1/contract`, () => HttpResponse.json(contract)));
+    const client = new OutlayerClient({ apiKey });
+    const r = await client.getWalletContract();
+    expect(r).toEqual(contract);
+  });
+
+  it('answers a wallet with no wallet contract as not found', async () => {
+    server.use(
+      http.get(`${BASE}/wallet/v1/contract`, () =>
+        HttpResponse.json(
+          { error: 'request_not_found', message: 'Request not found' },
+          { status: 404 },
+        ),
+      ),
+    );
+    const client = new OutlayerClient({ apiKey });
+    await expect(client.getWalletContract()).rejects.toBeInstanceOf(NotFoundError);
   });
 });

@@ -21,16 +21,16 @@ The first step creates a fresh wallet and returns an API key. The key is shown *
 import { OutlayerClient } from '@outlayer/sdk';
 
 // Anonymous wallet on OutLayer's shared master (most common — pick this for now)
-const { apiKey, walletId, handoffUrl, nearAccountId } = await OutlayerClient.register();
+const { api_key, wallet_id, handoff_url, near_account_id } = await OutlayerClient.register();
 
 // OR — bind to a customer vault for sovereign custody (advanced)
 // Vault must be deployed first via the dashboard or CLI — see docs/vaults.md
 // const wallet = await OutlayerClient.register({ vaultId: 'vault.alice.near' });
 
-console.log('API key:', apiKey);
-console.log('Wallet ID:', walletId);
-console.log('NEAR address:', nearAccountId);
-console.log('Set policy at:', handoffUrl);
+console.log('API key:', api_key);
+console.log('Wallet ID:', wallet_id);
+console.log('NEAR address:', near_account_id);
+console.log('Set policy at:', handoff_url);
 ```
 
 Output looks like:
@@ -42,6 +42,19 @@ NEAR address: 9c3c9e101c1f4f5e9c4a1d7b9a8f3c20
 Set policy:   https://app.outlayer.ai/wallet?key=wk_2a8b...
 ```
 
+Every call above runs on mainnet. To develop on testnet, either pass
+`network: 'testnet'` to each call (`OutlayerClient.register({ network: 'testnet' })`,
+`new OutlayerClient({ apiKey, network: 'testnet' })`) or set it once for the
+process:
+
+```bash
+OUTLAYER_NETWORK=testnet node agent.js
+```
+
+A call that passes `network` uses it; one that does not takes
+`OUTLAYER_NETWORK` (`mainnet` or `testnet`, as the `outlayer` CLI reads it),
+and mainnet when it is unset. Any other value throws.
+
 The wallet is now active. It has no policy, so every operation it is asked for is permitted — a policy is what restricts it. Paying for calls is a separate question: claim the wallet's trial (`POST /trial-key`, ten connector calls in its first week) or create a funded payment key.
 
 ## 3. Set a policy (optional but strongly recommended)
@@ -50,7 +63,7 @@ Without a policy, an attacker who steals the API key can drain the wallet. Setti
 
 ### Option A: dashboard (recommended for first time)
 
-Open `handoffUrl` in a browser. Connect your controller NEAR account. Fill in the policy form. The dashboard handles encryption, signing, and the on-chain submission.
+Open `handoff_url` in a browser. Connect your controller NEAR account. Fill in the policy form. The dashboard handles encryption, signing, and the on-chain submission.
 
 ### Option B: programmatic
 
@@ -69,31 +82,35 @@ const policy = {
 
 // 1. Encrypt it via the keystore TEE
 const encrypted = await client.policy.encrypt({
-  wallet_id: walletId,
+  wallet_id,
   rules: policy.rules,
 });
 
-// 2. Get a signature from the keystore (proves key ownership)
-const sig = await client.policy.sign(encrypted.encrypted_base64);
+// 2. Get a signature from the keystore for the account that will send the transaction
+const sig = await client.policy.sign(encrypted.encrypted_base64, 'controller.near');
 
-// 3. Submit `store_wallet_policy` on-chain (your controller account pays storage)
+// 3. Submit `store_wallet_policy` on-chain from that account (it pays storage)
 //    Use near-api-js, near-cli, or your favorite NEAR client to call:
 //
 //    outlayer.near::store_wallet_policy({
 //      wallet_pubkey: encrypted.wallet_pubkey,
 //      encrypted_data: encrypted.encrypted_base64,
-//      signature: sig.signature_hex,
+//      wallet_signature: sig.signature_hex,
+//      version: sig.version, locked: sig.locked,
+//      unfreeze: sig.unfreeze, valid_until: sig.valid_until,
 //    })
 
+//    A freeze moves the policy's version on: a write signed before it is refused, sign again.
+
 // 4. Tell the coordinator to drop its negative-policy cache
-await client.policy.invalidateCache(walletId);
+await client.policy.invalidateCache(wallet_id);
 ```
 
 See [policy.md](policy.md) for the full schema, including multisig configuration.
 
 ## 4. Fund the wallet
 
-The wallet is a regular NEAR account. Send funds to its `nearAccountId`. For cross-chain operations (withdraw to Ethereum, etc.) you need to **deposit into intents.near**:
+The wallet is a regular NEAR account. Send funds to its `near_account_id`. For cross-chain operations (withdraw to Ethereum, etc.) you need to **deposit into intents.near**:
 
 ```ts
 // Wrap NEAR if you don't have wrapped NEAR yet

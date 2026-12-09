@@ -67,11 +67,13 @@ export type {
   RequestStatusResponse,
   RequestListResponse,
   PolicyResponse,
+  PolicyOf,
   PolicyRules,
   ApprovalConfig,
   Capabilities,
   EncryptPolicyRequest,
   EncryptPolicyResponse,
+  OpenPolicyResponse,
   SignPolicyResponse,
   SignedPolicy,
   PolicyUpdatePending,
@@ -93,6 +95,8 @@ export type {
   ConfidentialOpResponse,
   ConfidentialBalanceResponse,
   ConfidentialBalancesResponse,
+  WalletContractKeyResponse,
+  WalletContractResponse,
 } from './client.js';
 
 export {
@@ -115,7 +119,10 @@ export type { ApiErrorCode, ErrorCode, KeyRefusalReason } from './errors.js';
 export type { ClientOptions, Network, RetryConfig, UnauthenticatedOptions } from './http.js';
 
 export * as inbox from './inbox.js';
-export { NETWORK_BASE_URLS } from './http.js';
+
+export { APPROVAL_WINDOW_SECS, VOTE_CLOCK_MARGIN_SECS, approvalVoteText } from './vote.js';
+export type { VoteSubject } from './vote.js';
+export { NETWORK_BASE_URLS, NETWORK_ENV, resolveNetwork } from './http.js';
 
 export { SEALED_FORMAT, getEncryptionPubkey, sealTo } from './seal.js';
 export type { EncryptionKeyOf } from './seal.js';
@@ -141,3 +148,6 @@ export type {
   WebhookKeyCacheOptions,
   WebhookRefusal,
 } from './webhook.js';
+
+// Everything `custody.ts` exports is the package's, under the same names.
+export * from './custody.js';

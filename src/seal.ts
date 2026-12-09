@@ -20,28 +20,19 @@
  * Firefox 130+, Safari 17+).
  */
 
+import { concat, hexBytes, utf8 } from './custody/bytes.js';
+
 const subtle = () => globalThis.crypto.subtle;
 
 /** The first byte of a sealed message. */
 export const SEALED_FORMAT = 0x02;
 const KEY_LEN = 32;
-const KDF_INFO = new TextEncoder().encode('outlayer:encryption-keys:v1:seal:kdf');
+const KDF_INFO = utf8('outlayer:encryption-keys:v1:seal:kdf');
 
 function fromHex(hex: string): Uint8Array {
-  if (hex.length % 2 !== 0 || /[^0-9a-fA-F]/.test(hex)) throw new Error('not hex');
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16);
-  return out;
-}
-
-function concat(...parts: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
+  const bytes = hexBytes(hex);
+  if (bytes === null) throw new Error('not hex');
+  return bytes;
 }
 
 /** Which key: the one a run of `project`, or a direct run of the build `wasm`, holds. */

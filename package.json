@@ -1,6 +1,6 @@
 {
   "name": "@outlayer/sdk",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "TypeScript SDK for OutLayer Agent Custody — multi-chain wallets with TEE-enforced policy.",
   "license": "MIT",
   "repository": {
@@ -41,17 +41,22 @@
   ],
   "scripts": {
     "sync-spec": "cp ../outlayer-coordinator/vendor/api-spec/openapi.yaml spec/openapi.yaml && npm run gen",
-    "gen": "openapi-typescript spec/openapi.yaml -o src/types.ts",
+    "gen": "openapi-typescript spec/openapi.yaml --default-non-nullable false -o src/types.ts",
     "build": "tsup",
     "dev": "tsup --watch",
-    "test": "vitest run",
+    "test": "npm run typecheck:tests && vitest run",
     "test:watch": "vitest",
     "lint": "biome check src tests",
     "format": "biome format --write src tests",
     "typecheck": "tsc --noEmit",
-    "release": "npm run gen && npm run typecheck && npm test && npm run build && npm publish"
+    "typecheck:tests": "tsc --noEmit -p tsconfig.types-check.json",
+    "check:cjs": "node tests/cjs-entry.cjs",
+    "release": "npm run gen && npm run typecheck && npm test && npm run build && npm run check:cjs && npm publish"
   },
   "dependencies": {
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
     "openapi-fetch": "^0.13.0"
   },
   "devDependencies": {
@@ -64,6 +69,6 @@
     "vitest": "^2.1.0"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   }
 }
